@@ -1,0 +1,8 @@
+define flow self check input
+  $response = execute self_check_input
+  if $response.is_blocked
+    bot refuse to respond
+    stop
+
+define bot refuse to respond
+  "I cannot help with that request."

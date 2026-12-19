@@ -9,11 +9,10 @@ class Settings(BaseSettings):
     bedrock_embed_model: str = 'amazon.titan-embed-text-v2:0'
 
     llm_provider: str = 'groq'  # 'groq' or 'bedrock'
+    groq_api_key: str = ''
     groq_model: str = 'openai/gpt-oss-120b'
     gemini_api_key: str = ''
     gemini_embed_model: str = 'gemini-embedding-001'
-    groq_model: str = 'openai/gpt-oss-120b'
-    gemini_api_key: str = ''
     pinecone_api_key: str = ''
     pinecone_index: str = 'enterprise-multi-agent'
     pinecone_cloud: str = 'aws'
