@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     pinecone_api_key: str = ''
     pinecone_index: str = 'enterprise-multi-agent'
     pinecone_cloud: str = 'aws'
-    pinecone_region: str = 'ap-southeast-2'
+    pinecone_region: str = 'us-east-1'
     database_url: str = ''
     rius_api_key: str = ''
     rius_service_name: str = 'enterprise-multi-agent'
