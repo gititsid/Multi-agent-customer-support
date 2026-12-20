@@ -24,3 +24,9 @@ def respond(system, question):
     if isinstance(output, list):
         return ' '.join(x.get('text', '') for x in output if isinstance(x, dict)).strip()
     return str(output)
+
+def structured(schema, system, question):
+    """Ask the model for an instance of the pydantic `schema`. Raises if the output does not validate."""
+    output = chat_model().with_structured_output(schema).invoke(
+        [SystemMessage(content=system), HumanMessage(content=question)])
+    return output if isinstance(output, schema) else schema.model_validate(output)

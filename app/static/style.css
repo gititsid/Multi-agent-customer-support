@@ -121,7 +121,7 @@ button {
 }
 
 .events {
-  height: 470px;
+  height: 280px;
   overflow: auto;
   font-size: 13px
 }
@@ -146,12 +146,47 @@ button {
   line-height: 1.6
 }
 
+.subhead {
+  margin-top: 18px
+}
+
+.tickets {
+  max-height: 220px;
+  overflow: auto;
+  font-size: 13px;
+  margin-bottom: 12px
+}
+
+.ticket {
+  border-left: 3px solid #f97316;
+  padding: 9px 12px;
+  margin-bottom: 9px;
+  background: #fff7ed;
+  overflow-wrap: anywhere
+}
+
+.ticket.p1 {
+  border-left-color: #dc2626;
+  background: #fef2f2
+}
+
+.ticket small {
+  display: block;
+  color: #64748b;
+  margin-top: 5px;
+  white-space: pre-wrap
+}
+
 .approval {
   background: #fff7ed;
   border: 1px solid #fdba74;
   border-radius: 10px;
   padding: 14px;
   margin-top: 12px
+}
+
+#approvalText {
+  white-space: pre-wrap
 }
 
 .hidden {

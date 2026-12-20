@@ -1,6 +1,7 @@
 let thread = null;
 const chat = document.querySelector('#chat'),
   events = document.querySelector('#events'),
+  tickets = document.querySelector('#tickets'),
   approval = document.querySelector('#approval');
 
 function bubble(text, cls) {
@@ -22,7 +23,25 @@ async function post(url, data) {
   if (!r.ok) throw Error(typeof j.detail === 'string' ? j.detail : 'Request failed');
   return j
 }
+async function refreshTickets() {
+  const r = await fetch('/api/escalations');
+  if (!r.ok) return;
+  const rows = await r.json();
+  if (!rows.length) return;
+  tickets.replaceChildren();
+  rows.forEach(t => {
+    const d = document.createElement('div');
+    d.className = 'ticket' + (t.priority === 'P1' ? ' p1' : '');
+    const b = document.createElement('b');
+    b.textContent = t.ticket + ' · ' + t.priority + ' · ' + t.reason + (t.order_id ? ' · ' + t.order_id : '') + ' · ' + t.status;
+    const s = document.createElement('small');
+    s.textContent = t.summary;
+    d.append(b, s);
+    tickets.append(d)
+  })
+}
 async function refresh() {
+  refreshTickets();
   if (!thread) return;
   const r = await fetch('/api/events/' + encodeURIComponent(thread));
   const rows = await r.json();
@@ -42,9 +61,11 @@ async function refresh() {
 function render(x) {
   thread = x.thread_id;
   if (x.status === 'approval_required') {
+    const a = x.approval;
     approval.classList.remove('hidden');
-    document.querySelector('#approvalText').textContent = 'Order ' + x.approval.order_id + ' · $' + x.approval.amount + ' · ' + x.approval.reason;
-    bubble('A human reviewer must approve this refund.', 'ai')
+    document.querySelector('#approvalText').textContent =
+      a.type.toUpperCase() + ' · Order ' + a.order_id + ' · ₹' + Number(a.amount).toFixed(2) + '\n' + a.summary;
+    bubble('Thanks. I have sent this ' + a.type + ' request to a human reviewer for approval.', 'ai')
   } else {
     approval.classList.add('hidden');
     bubble(x.answer, 'ai')
@@ -95,3 +116,4 @@ document.querySelector('#new').onclick = () => {
   events.textContent = 'Agent events will appear here.';
   bubble('New case started. Enter an order number.', 'ai')
 };
+refreshTickets();

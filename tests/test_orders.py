@@ -1,0 +1,112 @@
+from app.agents.router import RouterDecision
+from app.db import connect, escalations, get_order
+
+
+def order_request(order_id, action, new_value=None):
+    return RouterDecision(intent='order', order_id=order_id, order_action=action, new_value=new_value)
+
+
+def action_requests():
+    with connect() as c:
+        return c.execute('SELECT * FROM action_requests ORDER BY created_at').fetchall()
+
+
+def test_cancelling_a_placed_prepaid_order_needs_approval_then_refunds(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'cancel'))
+    state = ask('Please cancel BO-100001')
+    [pending] = state.interrupts
+    assert (pending.value['type'], pending.value['amount']) == ('cancel', 299.0)
+    assert get_order('BO-100001')['status'] == 'Order Placed'
+
+    state = decide(True)
+    order = get_order('BO-100001')
+    assert (order['status'], order['refunded']) == ('Cancelled', True)
+    assert 'cancelled' in state.values['answer'] and '₹299.00 will be refunded' in state.values['answer']
+
+
+def test_cancelling_a_cod_order_refunds_nothing(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100002', 'cancel'))
+    assert ask('cancel BO-100002').interrupts[0].value['amount'] == 0.0
+    decide(True)
+    order = get_order('BO-100002')
+    assert (order['status'], order['refunded']) == ('Cancelled', False)
+
+
+def test_dispatched_orders_cannot_be_cancelled(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100004', 'cancel'))
+    state = ask('cancel BO-100004')
+    assert not state.interrupts and action_requests() == []
+    assert 'refuse the parcel at the doorstep' in state.values['answer']
+    assert get_order('BO-100004')['status'] == 'In Transit'
+
+
+def test_cancel_is_rechecked_if_the_order_moved_on_before_approval(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'cancel'))
+    ask('cancel BO-100001')
+    with connect() as c:
+        c.execute("UPDATE orders SET status='Packed' WHERE id='BO-100001'")
+    state = decide(True)
+    assert get_order('BO-100001')['status'] == 'Packed'
+    assert action_requests()[0]['decision'] == 'no_longer_eligible'
+    assert 'locked for dispatch' in state.values['answer']
+
+
+def test_phone_change_before_dispatch_updates_the_order(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone', '+91 98200 11223'))
+    state = ask('change the phone on BO-100001 to +91 98200 11223')
+    assert state.interrupts[0].value['type'] == 'modify'
+    assert '9820011223' in state.interrupts[0].value['summary']
+    state = decide(True)
+    assert get_order('BO-100001')['customer_phone'] == '9820011223'
+    assert 'phone number for order BO-100001 is now 9820011223' in state.values['answer']
+
+
+def test_phone_change_after_dispatch_adds_an_alternate_number(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100004', 'modify_phone', '9820011223'))
+    ask('add 9820011223 for BO-100004')
+    decide(True)
+    order = get_order('BO-100004')
+    assert (order['alternate_phone'], order['customer_phone']) == ('9820011223', '9930011223')
+
+
+def test_address_change_before_dispatch_updates_the_order(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_address', 'Flat 14, Sea View Apartments, Bandra West'))
+    ask('fix my flat number on BO-100001: Flat 14, Sea View Apartments, Bandra West')
+    decide(True)
+    assert get_order('BO-100001')['address'] == 'Flat 14, Sea View Apartments, Bandra West'
+
+
+def test_rejected_change_leaves_the_order_unchanged(ask, decide, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone', '9820011223'))
+    ask('change phone on BO-100001 to 9820011223')
+    decide(False)
+    assert get_order('BO-100001')['customer_phone'] == '9876543210'
+
+
+def test_address_fix_after_dispatch_becomes_a_courier_ticket(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100004', 'modify_address', 'Flat 8, Shanti Niketan Society'))
+    state = ask('BO-100004 has the wrong flat number, it should be Flat 8, Shanti Niketan Society')
+    assert not state.interrupts and action_requests() == []
+    [ticket] = escalations()
+    assert (ticket['reason'], ticket['order_id']) == ('address_update', 'BO-100004')
+    assert 'Flat 8, Shanti Niketan Society' in ticket['summary']
+    assert ticket['ticket'] in state.values['answer']
+
+
+def test_missing_or_invalid_new_value_is_asked_for_again(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone'),
+                         order_request('BO-100001', 'modify_phone', '12345'))
+    assert 'new phone number' in ask('I need to change the phone number on BO-100001').values['answer']
+    state = ask('12345')
+    assert not state.interrupts and '10-digit' in state.values['answer']
+
+
+def test_product_swaps_are_explained_not_requested(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_product'))
+    state = ask('swap the shampoo in BO-100001 for conditioner')
+    assert not state.interrupts and 'cancel it free of charge and place a new order' in state.values['answer']
+
+
+def test_status_reply_is_a_template(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100004', 'status'))
+    assert ask('where is BO-100004').values['answer'] == 'Order BO-100004 status: In Transit. Amount: ₹299.00.'

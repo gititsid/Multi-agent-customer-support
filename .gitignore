@@ -228,4 +228,10 @@ __marimo__/
 # Python version manager
 .python-version
 
+#files
+data/docs
 
+# pymupdf4llm output samples used to check the parser
+/return.md
+/order_cancellation.md
+/bundles.md

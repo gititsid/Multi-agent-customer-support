@@ -1,19 +1,19 @@
-"""FastAPI API: real cloud services, durable conversation, isolated Pinecone memory."""
-import uuid, json, logging
+"""FastAPI API: real cloud services, durable conversation, thread-scoped LLM memory."""
+import uuid, logging
 from pathlib import Path
 import rius
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.config import settings
-from app.db import init, connect, message, event, policies, history, save_fact, facts
+from app.db import init, connect, message, event, documents, escalations, history, memories
+from app.services import vectorstore
 from app.services.guardrails import validate
-from app.services.facts import extract_facts
-from app.services.memory import seed_policies, upsert_fact, index
-from app.agents.workflow import build
+from app.services.memory import extract_memory
+from app.agents.graph import build
 
 
 BASE = Path(__file__).parent
@@ -37,9 +37,9 @@ def startup():
     checkpointer = _checkpoint_context.__enter__()
     checkpointer.setup()
     workflow = build(checkpointer)
-    # Fail startup loudly if Pinecone/Bedrock ingestion cannot initialize.
-    result = seed_policies(policies())
-    event('system', 'knowledge_seeded', result)
+    # Fail startup loudly if Pinecone is unreachable or the index has the wrong dimension.
+    # Documents are loaded separately: uv run python -m app.knowledge.ingest data/docs
+    vectorstore.index()
 
 
 
@@ -67,7 +67,7 @@ def home(request: Request): return templates.TemplateResponse(request, 'index.ht
 
 @app.post('/api/chat')
 @rius.observe
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, background_tasks: BackgroundTasks):
     thread = req.thread_id or str(uuid.uuid4())
     if req.thread_id:
         old = workflow.get_state({'configurable': {'thread_id': thread}})
@@ -79,21 +79,18 @@ def chat(req: ChatRequest):
         event(thread,'guardrail_blocked',{'reason':str(e)})
         return {'thread_id':thread,'status':'completed','answer':'I cannot help with that request.'}
     try:
-        # Explicit facts are persisted in Postgres and Pinecone. Do not swallow vector errors.
-        extracted = extract_facts(req.question)
-        for key,value in extracted.items():
-            upsert_fact(thread,key,value)
-            save_fact(thread,key,value)
         message(thread,'user',req.question)
         workflow.invoke({'question':req.question,'thread_id':thread},
                         config={'configurable':{'thread_id':thread}})
         result = view(thread)
         if result['status']=='completed': message(thread,'assistant',result['answer'])
-        return result
     except Exception as e:
         logging.getLogger(__name__).exception('Chat workflow failed')
         event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
         raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.')
+    # Runs after the response is sent, so memory extraction adds no latency to the reply.
+    background_tasks.add_task(extract_memory, thread, req.question, result.get('answer', ''))
+    return result
 
 
 @app.post('/api/approve')
@@ -120,18 +117,27 @@ def events(thread_id: str):
 
 @app.get('/api/health')
 def health():
-    return {'ok':workflow is not None,'index':settings.pinecone_index,'semantic_memory_namespace':'customer-memory'}
+    return {'ok':workflow is not None,'index':settings.pinecone_index,
+            'knowledge_namespace':settings.kb_namespace,'memory_namespace':settings.memory_namespace}
 
 @app.get('/api/knowledge')
 def knowledge():
-    return {'documents':[{'id':d['id'],'title':d['title']} for d in policies()], 'source':'pinecone'}
+    return {'documents':[{'slug':d['slug'],'title':d['title'],'doc_code':d['doc_code'],'topic':d['topic'],
+                          'chunks':d['chunk_count']} for d in documents()],
+            'source':f'pinecone:{settings.kb_namespace}'}
 
 @app.get('/api/orders')
 def orders():
     # Local teaching dashboard only: protect this endpoint before internet deployment.
     with connect() as c:
-        rows=c.execute('SELECT id,status,amount,refunded FROM orders ORDER BY id').fetchall()
+        rows=c.execute('SELECT id,product,status,amount,payment_mode,refunded FROM orders ORDER BY id').fetchall()
     return {'orders':[dict(r,amount=float(r['amount'])) for r in rows]}
+
+@app.get('/api/escalations')
+def escalation_tickets():
+    # Support-console view of every conversation's tickets. Development-only: add authentication before deploying.
+    return [{**{k: r[k] for k in ('ticket', 'thread_id', 'order_id', 'reason', 'priority', 'summary', 'status')},
+             'created_at': r['created_at'].isoformat()} for r in escalations()]
 
 @app.get('/api/history/{thread_id}')
 def conversation_history(thread_id: str): return history(thread_id)
@@ -139,12 +145,13 @@ def conversation_history(thread_id: str): return history(thread_id)
 @app.get('/api/memory/{thread_id}')
 def memory_info(thread_id: str):
     # Never expose this unauthenticated in public deployments.
-    return {'thread_id':thread_id,'facts':facts(thread_id),
-            'namespace':'customer-memory','index':settings.pinecone_index}
+    return {'thread_id':thread_id,
+            'memories':[{'id':m['id'],'content':m['content'],'updated_at':m['updated_at'].isoformat()} for m in memories(thread_id)],
+            'namespace':settings.memory_namespace,'index':settings.pinecone_index}
 
 @app.get('/api/refund-requests/{thread_id}')
 def refund_requests(thread_id: str):
     # Development-only: do not expose this endpoint without authentication.
     with connect() as c:
-        rows=c.execute('SELECT id,order_id,decision,amount,created_at,decided_at FROM refund_requests WHERE thread_id=%s ORDER BY created_at DESC',(thread_id,)).fetchall()
+        rows=c.execute("SELECT id,order_id,decision,amount,created_at,decided_at FROM action_requests WHERE thread_id=%s AND action_type='refund' ORDER BY created_at DESC",(thread_id,)).fetchall()
     return [{'id':str(r['id']),'order_id':r['order_id'],'decision':r['decision'],'amount':float(r['amount']),'created_at':r['created_at'].isoformat(),'decided_at':r['decided_at'].isoformat() if r['decided_at'] else None} for r in rows]

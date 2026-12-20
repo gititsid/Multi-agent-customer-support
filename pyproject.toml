@@ -19,6 +19,17 @@ dependencies = [
     "pinecone>=5,<9",
     "psycopg[binary,pool]>=3.2,<4",
     "pydantic-settings>=2,<3",
+    "pymupdf4llm>=2.3",
     "python-dotenv>=1,<2",
     "uvicorn[standard]>=0.30,<1",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore:builtin type .* has no __module__ attribute:DeprecationWarning"]

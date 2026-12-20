@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     gemini_embed_model: str = 'gemini-embedding-001'
     pinecone_api_key: str = ''
     pinecone_index: str = 'enterprise-multi-agent'
+    kb_namespace: str = 'kb-v1'  # PDF knowledge base written by app.knowledge.ingest
+    memory_namespace: str = 'thread-memory'  # LLM-extracted memories, one vector per memory
     pinecone_cloud: str = 'aws'
     pinecone_region: str = 'us-east-1'
     database_url: str = ''
