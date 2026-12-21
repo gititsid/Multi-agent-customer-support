@@ -41,9 +41,14 @@ class MemoryOperations(BaseModel):
     operations: list[MemoryOperation] = Field(default_factory=list)
 
 
-def load_memories(thread_id, question):
-    """Return (memories, strategy). Small threads read Postgres; larger ones search Pinecone with the question."""
-    rows = db.memories(thread_id, limit=FULL_LOAD_LIMIT + 1)
+def load_memories(thread_id, question, rows=None):
+    """Return (memories, strategy). Small threads use the Postgres rows; larger ones search Pinecone with the question.
+
+    rows are the thread's first FULL_LOAD_LIMIT + 1 memories if the caller already loaded them
+    (see db.turn_context); otherwise they are read here.
+    """
+    if rows is None:
+        rows = db.memories(thread_id, limit=FULL_LOAD_LIMIT + 1)
     if len(rows) <= FULL_LOAD_LIMIT:
         return [r['content'] for r in rows], 'postgres'
     result = vectorstore.index().query(vector=embeddings.embedding(question), top_k=SEARCH_TOP_K, include_metadata=True,

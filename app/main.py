@@ -1,5 +1,6 @@
 """FastAPI API: real cloud services, durable conversation, thread-scoped LLM memory."""
 import uuid, logging
+from datetime import datetime, timezone
 from pathlib import Path
 import rius
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -9,7 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.config import settings
-from app.db import init, connect, message, event, documents, escalations, history, memories
+from app.db import (init, connect, event, documents, escalations, history, memories,
+                    buffer_events, finish_turn, open_pool, close_pool, checkpoint_pool)
 from app.services import vectorstore
 from app.services.guardrails import validate
 from app.services.memory import extract_memory
@@ -21,20 +23,23 @@ app = FastAPI(title='Enterprise Multi-Agent Support')
 app.mount('/static', StaticFiles(directory=BASE/'static'), name='static')
 templates = Jinja2Templates(directory=BASE/'templates')
 workflow = None
-_checkpoint_context = None
+_checkpoint_pool = None
 
 
 
 @app.on_event('startup')
 def startup():
-    global workflow, _checkpoint_context
+    global workflow, _checkpoint_pool
     if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
+    # Pay the ~2 s connection cost here, once, instead of on every request.
+    open_pool()
     init()
     if settings.rius_api_key:
         rius.init(api_key=settings.rius_api_key, service_name=settings.rius_service_name,
                   capture_content=settings.rius_capture_content)
-    _checkpoint_context = PostgresSaver.from_conn_string(settings.database_url)
-    checkpointer = _checkpoint_context.__enter__()
+    _checkpoint_pool = checkpoint_pool()
+    _checkpoint_pool.open(wait=True, timeout=30)
+    checkpointer = PostgresSaver(_checkpoint_pool)
     checkpointer.setup()
     workflow = build(checkpointer)
     # Fail startup loudly if Pinecone is unreachable or the index has the wrong dimension.
@@ -45,7 +50,10 @@ def startup():
 
 @app.on_event('shutdown')
 def shutdown():
-    if _checkpoint_context is not None: _checkpoint_context.__exit__(None,None,None)
+    global _checkpoint_pool
+    if _checkpoint_pool is not None: _checkpoint_pool.close()
+    _checkpoint_pool = None
+    close_pool()
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
@@ -55,15 +63,26 @@ class ApprovalRequest(BaseModel):
     thread_id: str
     approved: bool
 
-def view(thread_id):
-    state = workflow.get_state({'configurable': {'thread_id': thread_id}})
-    if state.interrupts:
-        return {'thread_id':thread_id,'status':'approval_required','approval':state.interrupts[0].value}
-    return {'thread_id':thread_id,'status':'completed',
-            'answer':state.values.get('answer','No response available.')}
+def run(thread_id, graph_input):
+    """Run the graph and build the API response from its output, without reading the checkpoint back.
+
+    durability='exit' saves the checkpoint once when the run ends or pauses at an approval, instead of
+    after every node. A crash mid-turn loses only that turn, which the client sees as an error anyway.
+    """
+    out = workflow.invoke(graph_input, config={'configurable': {'thread_id': thread_id}}, durability='exit')
+    if out.get('__interrupt__'):
+        return {'thread_id':thread_id,'status':'approval_required','approval':out['__interrupt__'][0].value}
+    return {'thread_id':thread_id,'status':'completed','answer':out.get('answer') or 'No response available.'}
 
 @app.get('/')
 def home(request: Request): return templates.TemplateResponse(request, 'index.html', {})
+
+BLOCKED_REPLY = 'I cannot help with that request.'
+
+
+def _reply(result):
+    return result['answer'] if result and result['status'] == 'completed' else None
+
 
 @app.post('/api/chat')
 @rius.observe
@@ -73,23 +92,29 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
         old = workflow.get_state({'configurable': {'thread_id': thread}})
         if old.interrupts:
             raise HTTPException(409,'Resolve pending human approval before sending another message.')
-    try:
-        validate(req.question)
-    except ValueError as e:
-        event(thread,'guardrail_blocked',{'reason':str(e)})
-        return {'thread_id':thread,'status':'completed','answer':'I cannot help with that request.'}
-    try:
-        message(thread,'user',req.question)
-        workflow.invoke({'question':req.question,'thread_id':thread},
-                        config={'configurable':{'thread_id':thread}})
-        result = view(thread)
-        if result['status']=='completed': message(thread,'assistant',result['answer'])
-    except Exception as e:
-        logging.getLogger(__name__).exception('Chat workflow failed')
-        event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
+    started = datetime.now(timezone.utc)
+    result, blocked = None, False
+    # Node events are buffered and saved with both messages in one write when the turn ends,
+    # including when it fails or pauses for approval (then there is no reply yet).
+    with buffer_events() as buffered:
+        try:
+            try:
+                validate(req.question)
+            except ValueError as e:
+                event(thread,'guardrail_blocked',{'reason':str(e)})
+                result, blocked = {'thread_id':thread,'status':'completed','answer':BLOCKED_REPLY}, True
+            else:
+                result = run(thread, {'question':req.question,'thread_id':thread})
+        except Exception as e:
+            logging.getLogger(__name__).exception('Chat workflow failed')
+            event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
+        finally:
+            finish_turn(thread, buffered, user_msg=req.question, user_at=started, assistant_msg=_reply(result))
+    if result is None:
         raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.')
-    # Runs after the response is sent, so memory extraction adds no latency to the reply.
-    background_tasks.add_task(extract_memory, thread, req.question, result.get('answer', ''))
+    if not blocked:
+        # Runs after the response is sent, so memory extraction adds no latency to the reply.
+        background_tasks.add_task(extract_memory, thread, req.question, result.get('answer', ''))
     return result
 
 
@@ -98,14 +123,17 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
 def approve(req: ApprovalRequest):
     state = workflow.get_state({'configurable':{'thread_id':req.thread_id}})
     if not state.interrupts: raise HTTPException(409,'No pending approval for this case')
-    try:
-        workflow.invoke(Command(resume={'approved':req.approved}),
-                        config={'configurable':{'thread_id':req.thread_id}})
-    except Exception:
-        logging.getLogger(__name__).exception('Approval workflow failed')
+    result = None
+    with buffer_events() as buffered:
+        try:
+            result = run(req.thread_id, Command(resume={'approved':req.approved}))
+        except Exception as e:
+            logging.getLogger(__name__).exception('Approval workflow failed')
+            event(req.thread_id,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
+        finally:
+            finish_turn(req.thread_id, buffered, assistant_msg=_reply(result))
+    if result is None:
         raise HTTPException(500,'Approval failed; inspect server logs.')
-    result = view(req.thread_id)
-    if result['status']=='completed': message(req.thread_id,'assistant',result['answer'])
     return result
 
 

@@ -4,19 +4,20 @@ from typing import Literal
 import rius
 from pydantic import BaseModel, Field
 from app.agents import prompts
-from app.db import event, history
+from app.db import event
 from app.services.llm import structured
 
 ORDER_RE = re.compile(r'\bBO[- ]?(\d{6})\b', re.I)
 HISTORY_TURNS = 6
 
 ROUTES = {'product': 'knowledge_agent', 'policy': 'knowledge_agent', 'general': 'knowledge_agent',
-          'order': 'order_agent', 'returns': 'returns_agent', 'escalation': 'escalation_agent'}
+          'order': 'order_agent', 'returns': 'returns_agent', 'escalation': 'escalation_agent',
+          'out_of_scope': 'out_of_scope_agent'}
 
 
 class RouterDecision(BaseModel):
     """How to handle the customer's latest message."""
-    intent: Literal['product', 'policy', 'order', 'returns', 'escalation', 'general']
+    intent: Literal['product', 'policy', 'order', 'returns', 'escalation', 'general', 'out_of_scope']
     order_id: str | None = Field(None, description='Order ID such as BO-100004, only if the customer gave one')
     topic: Literal['shipping', 'payment', 'returns', 'cancellation', 'product', 'verification', 'company', 'none'] = 'none'
     order_action: Literal['status', 'cancel', 'modify_address', 'modify_phone', 'modify_pincode',
@@ -33,12 +34,9 @@ def find_order_ids(text):
     return [f'BO-{m.group(1)}' for m in ORDER_RE.finditer(text or '')]
 
 
-def _recent_history(thread_id, question):
-    """The last few messages before this one. /api/chat stores the question before the graph runs."""
-    prior = history(thread_id, limit=HISTORY_TURNS + 1)
-    if prior and prior[-1]['role'] == 'user' and prior[-1]['content'] == question:
-        prior = prior[:-1]
-    return prior[-HISTORY_TURNS:]
+def _recent_history(s):
+    """The last few messages before this one. The current question is saved only after the turn ends."""
+    return list(s.get('history') or [])[-HISTORY_TURNS:]
 
 
 def _router_input(prior, question):
@@ -58,7 +56,7 @@ def _pick_order_id(llm_id, question, prior, previous):
 @rius.observe
 def router(s):
     q, tid = s['question'], s['thread_id']
-    prior = _recent_history(tid, q)
+    prior = _recent_history(s)
     try:
         decision = structured(RouterDecision, prompts.ROUTER, _router_input(prior, q))
     except Exception as e:

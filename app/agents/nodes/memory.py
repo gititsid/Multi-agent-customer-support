@@ -1,11 +1,14 @@
-"""Memory node: loads the thread's long-term memories at the start of every turn."""
+"""Memory node: loads the thread's long-term memories and recent messages at the start of every turn."""
 import rius
-from app.db import event
-from app.services.memory import load_memories
+from app import db
+from app.services.memory import FULL_LOAD_LIMIT, load_memories
+
+HISTORY_LIMIT = 10
 
 
 @rius.observe
 def load_memory(s):
-    memories, strategy = load_memories(s['thread_id'], s['question'])
-    event(s['thread_id'], 'memory_loaded', {'count': len(memories), 'strategy': strategy})
-    return {'memories': memories}
+    ctx = db.turn_context(s['thread_id'], memory_limit=FULL_LOAD_LIMIT + 1, history_limit=HISTORY_LIMIT)
+    memories, strategy = load_memories(s['thread_id'], s['question'], rows=ctx['memories'])
+    db.event(s['thread_id'], 'memory_loaded', {'count': len(memories), 'strategy': strategy})
+    return {'memories': memories, 'history': ctx['history']}

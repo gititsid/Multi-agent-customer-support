@@ -1,10 +1,17 @@
-"""PostgreSQL is the transactional source of truth; schema changes and seed data are idempotent."""
-import json, uuid
+"""PostgreSQL is the transactional source of truth; schema changes and seed data are idempotent.
+
+Connections come from an app-side pool, so a database call costs one network round trip instead of a
+new TCP/TLS connection (about 2 s to the remote Render database). Connections are in autocommit
+mode: a single statement needs no BEGIN/COMMIT round trips, and multi-statement work that must be
+atomic uses `with c.transaction():`.
+"""
+import atexit, contextvars, json, threading, uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from app.config import settings
 from app.domain.rules import cancellation_eligibility, modification_eligibility, normalise_new_value, return_eligibility
 
@@ -20,60 +27,171 @@ ORDER_COLUMNS = (
 MODIFIABLE_COLUMNS = {'address', 'pin_code', 'customer_phone', 'alternate_phone'}
 
 
-def connect():
+_pool = None
+_pool_url = None
+_pool_lock = threading.Lock()
+
+
+def _new_pool(url, min_size, max_size, **kwargs):
+    # No per-checkout health check: it would cost a round trip on every query. TCP keepalives stop
+    # idle connections being dropped, and max_lifetime recycles them regularly.
+    return ConnectionPool(url, min_size=min_size, max_size=max_size, open=False, max_idle=300, max_lifetime=1800,
+                          kwargs={'autocommit': True, 'row_factory': dict_row,
+                                  'keepalives': 1, 'keepalives_idle': 30, **kwargs})
+
+
+def pool():
+    """The shared pool for DATABASE_URL, created on first use (and again if the URL changes)."""
+    global _pool, _pool_url
     if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
-    return psycopg.connect(settings.database_url,row_factory=dict_row)
+    with _pool_lock:
+        if _pool is None or _pool_url != settings.database_url:
+            if _pool is not None: _pool.close()
+            _pool, _pool_url = _new_pool(settings.database_url, 2, 10), settings.database_url
+            _pool.open(wait=False)
+        return _pool
+
+
+def open_pool(min_size=2, timeout=30):
+    """Open the pool and wait until min_size connections are ready (call at startup)."""
+    global _pool, _pool_url
+    if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
+    with _pool_lock:
+        if _pool is not None: _pool.close()
+        _pool, _pool_url = _new_pool(settings.database_url, min_size, max(min_size, 10)), settings.database_url
+        _pool.open(wait=True, timeout=timeout)
+    return _pool
+
+
+def close_pool():
+    global _pool, _pool_url
+    with _pool_lock:
+        if _pool is not None: _pool.close()
+        _pool, _pool_url = None, None
+
+
+atexit.register(close_pool)
+
+
+def checkpoint_pool(min_size=1, max_size=5):
+    """A separate pool for LangGraph's PostgresSaver, which needs prepare_threshold=0 (statements are
+    prepared on first use). The app pool can't use that setting because migrate() sends several
+    statements in one call. The caller opens and closes it."""
+    if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
+    return _new_pool(settings.database_url, min_size, max_size, prepare_threshold=0)
+
+
+def connect():
+    """Borrow a pooled connection: `with connect() as c: ...` returns it to the pool afterwards."""
+    return pool().connection()
+
+
+_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount NUMERIC(12,2),delivered BOOLEAN DEFAULT FALSE,refunded BOOLEAN DEFAULT FALSE);
+{''.join(f'ALTER TABLE orders ADD COLUMN IF NOT EXISTS {column};' for column in ORDER_COLUMNS)}
+CREATE TABLE IF NOT EXISTS events(id UUID PRIMARY KEY,thread_id TEXT,kind TEXT,detail JSONB,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id,created_at);
+CREATE TABLE IF NOT EXISTS messages(id UUID PRIMARY KEY,thread_id TEXT,role TEXT,content TEXT,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id,created_at);
+CREATE TABLE IF NOT EXISTS documents(slug TEXT PRIMARY KEY,title TEXT NOT NULL,doc_code TEXT,doc_type TEXT,topic TEXT,
+  version TEXT,effective_date TEXT,file_hash TEXT NOT NULL,chunk_count INT NOT NULL,ingested_at TIMESTAMPTZ DEFAULT now());
+CREATE SEQUENCE IF NOT EXISTS escalation_ticket_seq START 10001;
+CREATE TABLE IF NOT EXISTS escalations(id UUID PRIMARY KEY,ticket TEXT UNIQUE NOT NULL DEFAULT 'TKT-' || nextval('escalation_ticket_seq'),
+  thread_id TEXT NOT NULL,order_id TEXT,reason TEXT NOT NULL,priority TEXT NOT NULL,summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS escalations_one_open ON escalations(thread_id,reason) WHERE status='open';
+CREATE TABLE IF NOT EXISTS action_requests(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,order_id TEXT NOT NULL,
+  action_type TEXT NOT NULL,payload JSONB NOT NULL DEFAULT '{{}}',amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+  decision TEXT NOT NULL DEFAULT 'pending',created_at TIMESTAMPTZ DEFAULT now(),decided_at TIMESTAMPTZ);
+CREATE UNIQUE INDEX IF NOT EXISTS action_requests_one_pending ON action_requests(thread_id,order_id,action_type) WHERE decision='pending';
+CREATE TABLE IF NOT EXISTS memories(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,content TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS memories_thread ON memories(thread_id);
+"""
+# The older refund_requests, memory_facts and knowledge_documents tables are no longer used.
+# They are not created any more, but existing ones are left untouched.
 
 
 def migrate():
-    """Create missing tables and columns. Never drops or rewrites existing data."""
+    """Create missing tables, columns and indexes in one round trip. Never drops or rewrites existing data."""
     with connect() as c:
-        c.execute('CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount NUMERIC(12,2),delivered BOOLEAN DEFAULT FALSE,refunded BOOLEAN DEFAULT FALSE)')
-        for column in ORDER_COLUMNS:
-            c.execute(f'ALTER TABLE orders ADD COLUMN IF NOT EXISTS {column}')
-        c.execute('CREATE TABLE IF NOT EXISTS events(id UUID PRIMARY KEY,thread_id TEXT,kind TEXT,detail JSONB,created_at TIMESTAMPTZ DEFAULT now())')
-        c.execute('CREATE TABLE IF NOT EXISTS messages(id UUID PRIMARY KEY,thread_id TEXT,role TEXT,content TEXT,created_at TIMESTAMPTZ DEFAULT now())')
-        # The older refund_requests, memory_facts and knowledge_documents tables are no longer used.
-        # They are not created any more, but existing ones are left untouched.
-        c.execute('CREATE TABLE IF NOT EXISTS documents(slug TEXT PRIMARY KEY,title TEXT NOT NULL,doc_code TEXT,doc_type TEXT,topic TEXT,'
-                  'version TEXT,effective_date TEXT,file_hash TEXT NOT NULL,chunk_count INT NOT NULL,ingested_at TIMESTAMPTZ DEFAULT now())')
-        c.execute('CREATE SEQUENCE IF NOT EXISTS escalation_ticket_seq START 10001')
-        c.execute("CREATE TABLE IF NOT EXISTS escalations(id UUID PRIMARY KEY,ticket TEXT UNIQUE NOT NULL DEFAULT 'TKT-' || nextval('escalation_ticket_seq'),"
-                  "thread_id TEXT NOT NULL,order_id TEXT,reason TEXT NOT NULL,priority TEXT NOT NULL,summary TEXT NOT NULL,"
-                  "status TEXT NOT NULL DEFAULT 'open',created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now())")
-        # At most one open ticket per conversation and reason; follow-ups are appended to it.
-        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS escalations_one_open ON escalations(thread_id,reason) WHERE status='open'")
-        c.execute('CREATE TABLE IF NOT EXISTS action_requests(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,order_id TEXT NOT NULL,'
-                  "action_type TEXT NOT NULL,payload JSONB NOT NULL DEFAULT '{}',amount NUMERIC(12,2) NOT NULL DEFAULT 0,"
-                  "decision TEXT NOT NULL DEFAULT 'pending',created_at TIMESTAMPTZ DEFAULT now(),decided_at TIMESTAMPTZ)")
-        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS action_requests_one_pending ON action_requests(thread_id,order_id,action_type) "
-                  "WHERE decision='pending'")
-        c.execute('CREATE TABLE IF NOT EXISTS memories(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,content TEXT NOT NULL,'
-                  'created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now())')
-        c.execute('CREATE INDEX IF NOT EXISTS memories_thread ON memories(thread_id)')
+        with c.transaction():
+            c.execute(_SCHEMA)
 
 
 def seed_orders(c):
     """Insert demo orders that are missing. delivered_days_ago becomes a timestamp relative to now."""
     now = datetime.now(timezone.utc)
+    rows = []
     for o in json.loads((DATA/'orders.json').read_text()):
         days = o['delivered_days_ago']
         delivered_at = None if days is None else now - timedelta(days=days)
-        c.execute('INSERT INTO orders(id,customer,customer_phone,product,category,amount,payment_mode,status,address,pin_code,'
-                  'delivered,delivered_at,refunded,final_sale) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) '
-                  'ON CONFLICT (id) DO NOTHING',
-                  (o['id'],o['customer'],o['customer_phone'],o['product'],o['category'],o['amount'],o['payment_mode'],
-                   o['status'],o['address'],o['pin_code'],delivered_at is not None,delivered_at,o['refunded'],o['final_sale']))
+        rows.append((o['id'],o['customer'],o['customer_phone'],o['product'],o['category'],o['amount'],o['payment_mode'],
+                     o['status'],o['address'],o['pin_code'],delivered_at is not None,delivered_at,o['refunded'],o['final_sale']))
+    with c.cursor() as cur:
+        cur.executemany('INSERT INTO orders(id,customer,customer_phone,product,category,amount,payment_mode,status,address,pin_code,'
+                        'delivered,delivered_at,refunded,final_sale) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) '
+                        'ON CONFLICT (id) DO NOTHING', rows)
 
 
 def init():
     migrate()
     with connect() as c:
-        seed_orders(c)
+        with c.transaction():
+            seed_orders(c)
+
+
+# Trace events raised while a chat turn runs are collected here and saved with finish_turn(), so a
+# turn makes one write instead of one per node. Outside a turn (e.g. the background memory task)
+# event() writes immediately.
+_turn_events = contextvars.ContextVar('turn_events', default=None)
+
+
+@contextmanager
+def buffer_events():
+    buffered = []
+    token = _turn_events.set(buffered)
+    try:
+        yield buffered
+    finally:
+        _turn_events.reset(token)
 
 
 def event(thread,kind,detail):
+    buffered = _turn_events.get()
+    if buffered is not None:
+        buffered.append((thread, kind, json.dumps(detail, default=str), datetime.now(timezone.utc)))
+        return
     with connect() as c:c.execute('INSERT INTO events(id,thread_id,kind,detail) VALUES(%s,%s,%s,%s::jsonb)',(uuid.uuid4(),thread,kind,json.dumps(detail,default=str)))
+
+
+def finish_turn(thread, events, user_msg=None, user_at=None, assistant_msg=None):
+    """Save a turn's user message, assistant reply and buffered events in one statement.
+    Explicit timestamps keep the user message before the events and the reply after them."""
+    now = datetime.now(timezone.utc)
+    messages = []
+    if user_msg is not None:
+        messages.append(('user', user_msg, user_at or now))
+    if assistant_msg is not None:
+        # Strictly after the user message and every event, so ordering never depends on the random ids.
+        latest = max([now, *(m[2] for m in messages), *(e[3] for e in events)])
+        messages.append(('assistant', assistant_msg, latest + timedelta(microseconds=1)))
+    if not messages and not events:
+        return
+    with connect() as c:
+        c.execute(
+            'WITH m AS (INSERT INTO messages(id,thread_id,role,content,created_at) '
+            '  SELECT id,%(t)s,role,content,ts FROM unnest(%(mid)s::uuid[],%(mrole)s::text[],%(mtext)s::text[],%(mts)s::timestamptz[]) '
+            '  AS x(id,role,content,ts) RETURNING 1), '
+            'e AS (INSERT INTO events(id,thread_id,kind,detail,created_at) '
+            '  SELECT id,thread_id,kind,detail::jsonb,ts FROM unnest(%(eid)s::uuid[],%(ethread)s::text[],%(ekind)s::text[],'
+            '  %(edetail)s::text[],%(ets)s::timestamptz[]) AS y(id,thread_id,kind,detail,ts) RETURNING 1) '
+            'SELECT (SELECT count(*) FROM m) AS messages,(SELECT count(*) FROM e) AS events',
+            {'t': thread,
+             'mid': [uuid.uuid4() for _ in messages], 'mrole': [m[0] for m in messages],
+             'mtext': [m[1] for m in messages], 'mts': [m[2] for m in messages],
+             'eid': [uuid.uuid4() for _ in events], 'ethread': [e[0] for e in events], 'ekind': [e[1] for e in events],
+             'edetail': [e[2] for e in events], 'ets': [e[3] for e in events]})
 
 
 def message(thread,role,content):
@@ -82,6 +200,20 @@ def message(thread,role,content):
 
 def history(thread,limit=12):
     with connect() as c:return list(reversed(c.execute('SELECT role,content FROM messages WHERE thread_id=%s ORDER BY created_at DESC,id DESC LIMIT %s',(thread,limit)).fetchall()))
+
+
+def turn_context(thread_id, memory_limit=16, history_limit=10):
+    """Everything a turn needs from Postgres in one round trip: the thread's memories (oldest first, at
+    most memory_limit) and its last history_limit messages (oldest first)."""
+    with connect() as c:
+        row = c.execute(
+            "SELECT (SELECT coalesce(json_agg(json_build_object('id',m.id::text,'content',m.content) ORDER BY m.created_at,m.id),'[]') "
+            "        FROM (SELECT id,content,created_at FROM memories WHERE thread_id=%(t)s ORDER BY created_at,id LIMIT %(ml)s) m) AS memories,"
+            "       (SELECT coalesce(json_agg(json_build_object('role',h.role,'content',h.content) ORDER BY h.created_at,h.id),'[]') "
+            "        FROM (SELECT id,role,content,created_at FROM messages WHERE thread_id=%(t)s "
+            "              ORDER BY created_at DESC,id DESC LIMIT %(hl)s) h) AS history",
+            {'t': thread_id, 'ml': memory_limit, 'hl': history_limit}).fetchone()
+    return {'memories': row['memories'], 'history': row['history']}
 
 
 def get_document(slug):
@@ -160,7 +292,7 @@ def record_action_request(thread_id, order_id, action_type, amount, payload):
 def decide_action_request(request_id, approved):
     """Record the reviewer's decision and apply it in one transaction. Request and order rows are locked, and
     the policy is checked again against the current order, so a request is never applied twice."""
-    with connect() as c:
+    with connect() as c, c.transaction():
         req=c.execute('SELECT * FROM action_requests WHERE id=%s FOR UPDATE',(request_id,)).fetchone()
         if not req: raise ValueError('Unknown action request')
         if req['decision']!='pending': return {'decision': req['decision'], 'message': None}

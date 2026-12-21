@@ -25,7 +25,7 @@ def main(argv=None):
               'Re-run with --yes to continue.', file=sys.stderr)
         return 1
     db.migrate()
-    with db.connect() as c:
+    with db.connect() as c, c.transaction():
         existing = [t for t in TABLES if c.execute('SELECT to_regclass(%s) AS t', (t,)).fetchone()['t']]
         c.execute('TRUNCATE ' + ', '.join(existing))
         db.seed_orders(c)

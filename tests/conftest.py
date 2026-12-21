@@ -47,6 +47,12 @@ def db():
 
 
 @pytest.fixture
+def db_ready(db):
+    """Alias of `db` for tests that import the app.db module under the name `db`."""
+    return None
+
+
+@pytest.fixture
 def llm(monkeypatch):
     from app.services import llm as llm_module
     fake = FakeChatModel()
@@ -91,19 +97,25 @@ def client(db, fakes):
         yield c
 
 
+def _run_turn(graph, thread, graph_input, user_msg=None):
+    """Run the graph the way the API does: buffer events, then save messages and events in one write."""
+    from app.db import buffer_events, finish_turn
+    config = {'configurable': {'thread_id': thread}}
+    with buffer_events() as buffered:
+        graph.invoke(graph_input, config=config, durability='exit')
+    state = graph.get_state(config)
+    finish_turn(thread, buffered, user_msg=user_msg,
+                assistant_msg=None if state.interrupts else state.values.get('answer', ''))
+    return state
+
+
 @pytest.fixture
 def decide(graph):
     """Resume a paused thread the way /api/approve does and return the graph state snapshot."""
     from langgraph.types import Command
-    from app.db import message
 
     def _decide(approved, thread='thread-1'):
-        config = {'configurable': {'thread_id': thread}}
-        graph.invoke(Command(resume={'approved': approved}), config=config)
-        state = graph.get_state(config)
-        if not state.interrupts:
-            message(thread, 'assistant', state.values.get('answer', ''))
-        return state
+        return _run_turn(graph, thread, Command(resume={'approved': approved}))
 
     return _decide
 
@@ -111,15 +123,8 @@ def decide(graph):
 @pytest.fixture
 def ask(graph):
     """Run one turn the way /api/chat does and return the graph state snapshot."""
-    from app.db import message
 
     def _ask(question, thread='thread-1'):
-        message(thread, 'user', question)
-        config = {'configurable': {'thread_id': thread}}
-        graph.invoke({'question': question, 'thread_id': thread}, config=config)
-        state = graph.get_state(config)
-        if not state.interrupts:
-            message(thread, 'assistant', state.values.get('answer', ''))
-        return state
+        return _run_turn(graph, thread, {'question': question, 'thread_id': thread}, user_msg=question)
 
     return _ask

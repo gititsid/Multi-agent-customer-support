@@ -17,6 +17,7 @@ class State(TypedDict, total=False):
     escalation_reason: str | None
     # Context and results for the current turn
     memories: list[str]  # long-term memories for this thread, loaded first
+    history: list[dict]  # earlier messages of this thread, oldest first ({'role', 'content'})
     order: dict | None
     passages: list[dict]
     escalation: dict | None  # {'reason', 'summary'} when an agent hands the case to a human

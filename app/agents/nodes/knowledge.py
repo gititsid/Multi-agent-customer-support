@@ -2,7 +2,7 @@
 import rius
 from app.agents import prompts
 from app.config import settings
-from app.db import event, history
+from app.db import event
 from app.services.llm import respond
 from app.services.vectorstore import search_knowledge
 
@@ -44,7 +44,7 @@ def knowledge_agent(s):
 
     parts = [f'Customer notes (facts the customer shared earlier in this conversation):\n{customer_notes(s)}']
     if intent == 'general':
-        prior = [m for m in history(tid, limit=11) if m['content'] != q][-10:]
+        prior = list(s.get('history') or [])[-10:]
         parts.append(f'Recent conversation (oldest first):\n{prompts.transcript(prior)}')
     if passages:
         parts.append(f'Passages:\n{format_passages(passages)}')
