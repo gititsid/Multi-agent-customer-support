@@ -6,6 +6,7 @@ pydantic-settings>=2,<3
 langgraph>=0.2,<2
 langchain-aws>=0.2,<2
 langchain-groq>=1,<2
+langchain-google-genai>=4.6,<5
 google-genai>=1,<2
 langchain-core>=0.3,<2
 pinecone>=5,<9

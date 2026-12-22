@@ -277,6 +277,22 @@ def modification_eligibility(order, change):
     return Eligibility('ineligible', 'not_modifiable', f"Order {oid} can't be changed ({status}). {SUPPORT_CONTACT}")
 
 
+_ORDER_ID = re.compile(r'\bBO[- ]?\d{6}\b', re.I)
+_PHONE = re.compile(r'(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)')
+_PINCODE = re.compile(r'(?<!\d)[1-9]\d{2}\s?\d{3}(?!\d)')
+
+
+def extract_new_value(change, text):
+    """Find a new phone number or pin code in a message; for an address, the whole message. None if absent.
+    Order IDs are removed first so BO-100001 is never read as a pin code. normalise_new_value still validates."""
+    text = (text or '').strip()
+    if change == 'address':
+        return text or None
+    pattern = {'phone': _PHONE, 'pincode': _PINCODE}.get(change)
+    match = pattern.search(_ORDER_ID.sub(' ', text)) if pattern else None
+    return match.group(0) if match else None
+
+
 def normalise_new_value(change, value):
     """Validate a new phone, pin code or address from the customer. None means ask again."""
     text = (value or '').strip()

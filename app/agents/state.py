@@ -22,5 +22,8 @@ class State(TypedDict, total=False):
     passages: list[dict]
     escalation: dict | None  # {'reason', 'summary'} when an agent hands the case to a human
     pending_action: dict | None  # {'action_type', 'order_id', 'amount', 'summary', 'payload'} awaiting approval
+    # {'action', 'need': 'order_id' | 'value', 'order_id'} when order_agent asked the customer for a detail.
+    # Saved in the checkpoint; the router reads it on the next turn and then clears it.
+    awaiting: dict | None
     decision: str
     answer: str

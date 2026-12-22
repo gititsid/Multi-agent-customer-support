@@ -39,14 +39,21 @@ def _cancel(s, order):
         'payload': {'resolution': elig.code, 'message': elig.message}}}
 
 
-def _modify(s, order, change):
+def awaiting(action, need, order_id=None):
+    """What the agent just asked the customer for, so the router can read the reply as the answer."""
+    return {'action': action, 'need': need, 'order_id': order_id}
+
+
+def _modify(s, order, action):
+    change = CHANGES[action]
     elig = modification_eligibility(order, change)
     if elig.status == 'ineligible':
         return {'answer': elig.message}
     value = normalise_new_value(change, s.get('new_value'))
-    if value is None:
-        return {'answer': INVALID[change] if s.get('new_value') else ASK_FOR[change]}
     oid = order['id']
+    if value is None:
+        return {'answer': INVALID[change] if s.get('new_value') else ASK_FOR[change],
+                'awaiting': awaiting(action, 'value', oid)}
     if elig.status == 'escalate':
         return {'escalation': {'reason': 'address_update', 'summary': f"Address fix for {oid} ({order['status']}): {value}"}}
     if elig.field == 'alternate_phone':
@@ -68,11 +75,12 @@ def order_agent(s):
     order = get_order(oid) if oid else None
     event(tid, 'order_agent', {'order_id': oid, 'found': bool(order), 'action': action})
     if not oid:
-        return {'answer': 'Please share your order ID. It looks like BO-100004.'}
+        return {'answer': 'Please share your order ID. It looks like BO-100004.', 'awaiting': awaiting(action, 'order_id')}
     if not order:
-        return {'answer': f'I could not find order {oid}. Please check the order ID.'}
+        return {'answer': f'I could not find order {oid}. Please check the order ID.',
+                'awaiting': awaiting(action, 'order_id')}
     if action == 'cancel':
         return {'order': order, **_cancel(s, order)}
     if action in CHANGES:
-        return {'order': order, **_modify(s, order, CHANGES[action])}
+        return {'order': order, **_modify(s, order, action)}
     return {'order': order, 'answer': status_reply(order)}

@@ -21,7 +21,8 @@ new_value: the new address, pin code or phone number if the customer gives one, 
 return_reason (returns intent only): change_of_mind, damaged (leaking, broken, cracked, missing pump), wrong_item, expired (expired or close to expiry), defect (bad smell, separation, curdling, pump failure), first_order_dislike (opened a product from their first BareONN order and did not like it), skin_reaction, unknown.
 opened: true if the customer says the product was opened or used, false if it is sealed or unused, null if they did not say.
 escalation_reason (escalation intent only): wants_human, safety (any skin or scalp reaction), complaint, refund_delay, lost_parcel, other.
-If the customer is adding details to an issue that was just escalated (for example a batch number or symptoms after a reaction), use escalation with the same escalation_reason."""
+If the customer is adding details to an issue that was just escalated (for example a batch number or symptoms after a reaction), use escalation with the same escalation_reason.
+answers_last_question: true only if the input says what the assistant is waiting for (an order ID, address, pin code or phone number) and the latest customer message gives it, alone or in a short sentence; false if the customer asks about something else, changes the subject or declines."""
 
 def transcript(messages):
     """Format stored messages as 'customer: ...' / 'assistant: ...' lines, oldest first."""

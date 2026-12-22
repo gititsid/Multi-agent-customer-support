@@ -94,8 +94,9 @@ def test_address_fix_after_dispatch_becomes_a_courier_ticket(ask, fakes):
 
 
 def test_missing_or_invalid_new_value_is_asked_for_again(ask, fakes):
+    # The reply answers the awaited question, so the value comes from the message, not the LLM.
     fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone'),
-                         order_request('BO-100001', 'modify_phone', '12345'))
+                         RouterDecision(intent='order', answers_last_question=True))
     assert 'new phone number' in ask('I need to change the phone number on BO-100001').values['answer']
     state = ask('12345')
     assert not state.interrupts and '10-digit' in state.values['answer']
@@ -110,3 +111,32 @@ def test_product_swaps_are_explained_not_requested(ask, fakes):
 def test_status_reply_is_a_template(ask, fakes):
     fakes.llm.structured(RouterDecision, order_request('BO-100004', 'status'))
     assert ask('where is BO-100004').values['answer'] == 'Order BO-100004 status: In Transit. Amount: ₹299.00.'
+
+
+# What the order agent is waiting for (state['awaiting'])
+
+def test_asking_for_a_new_value_records_what_is_awaited(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone'))
+    state = ask('I need to change the phone number on BO-100001')
+    assert state.values['awaiting'] == {'action': 'modify_phone', 'need': 'value', 'order_id': 'BO-100001'}
+
+
+def test_asking_for_an_order_id_records_what_is_awaited(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request(None, 'modify_pincode'))
+    state = ask('I want to change my pin code')
+    assert 'order ID' in state.values['answer']
+    assert state.values['awaiting'] == {'action': 'modify_pincode', 'need': 'order_id', 'order_id': None}
+
+
+def test_an_unknown_order_id_is_asked_for_again(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-999999', 'cancel'))
+    state = ask('cancel BO-999999')
+    assert 'could not find order BO-999999' in state.values['answer']
+    assert state.values['awaiting']['need'] == 'order_id'
+
+
+def test_nothing_is_awaited_after_a_valid_change_or_a_status_reply(ask, fakes):
+    fakes.llm.structured(RouterDecision, order_request('BO-100001', 'modify_phone', '9820011223'))
+    assert ask('change phone on BO-100001 to 9820011223').values['awaiting'] is None
+    fakes.llm.structured(RouterDecision, order_request('BO-100004', 'status'))
+    assert ask('where is BO-100004', thread='thread-2').values['awaiting'] is None

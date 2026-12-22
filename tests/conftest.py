@@ -16,6 +16,7 @@ _REAL_DB = settings.database_url
 settings.database_url = TEST_DB
 settings.enable_nemo = False
 settings.llm_provider = 'groq'
+settings.router_provider = 'llm'  # tests queue fake LLM router outputs; Decisions tests opt in per test
 for _key in ('groq_api_key', 'gemini_api_key', 'pinecone_api_key', 'rius_api_key',
              'aws_access_key_id', 'aws_secret_access_key', 'aws_session_token'):
     setattr(settings, _key, '')

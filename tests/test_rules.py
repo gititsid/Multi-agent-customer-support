@@ -166,3 +166,34 @@ def test_modification_eligibility(stage, change, status, code, field):
 ])
 def test_normalise_new_value(change, value, expected):
     assert normalise_new_value(change, value) == expected
+
+
+from app.domain.rules import extract_new_value  # noqa: E402
+
+
+@pytest.mark.parametrize('change,text,canonical', [
+    ('phone', 'my new number is +91 98200 11223', '9820011223'),
+    ('phone', 'change to 09820011223', '9820011223'),
+    ('phone', '98200-11223', '9820011223'),
+    ('phone', 'change the phone on BO-100001 to 9820011223', '9820011223'),
+    ('phone', 'BO-100001', None),
+    ('phone', '12345', None),
+    ('pincode', 'pin 400 050', '400050'),
+    ('pincode', 'new pin is 400050', '400050'),
+    ('pincode', 'BO-100001 pin 400050', '400050'),
+    ('pincode', 'BO-100001', None),
+    ('pincode', 'please call 9820011223', None),
+    ('pincode', 'no digits here', None),
+    ('address', '  Flat 14, Sea View Apartments, Bandra West ', 'Flat 14, Sea View Apartments, Bandra West'),
+    ('address', '   ', None),
+    ('product', 'swap it for the conditioner', None),
+    ('phone', None, None),
+])
+def test_extract_new_value(change, text, canonical):
+    assert normalise_new_value(change, extract_new_value(change, text)) == canonical
+
+
+def test_extract_new_value_returns_none_when_nothing_matches():
+    assert extract_new_value('pincode', 'BO-100001') is None
+    assert extract_new_value('phone', 'call me later') is None
+    assert extract_new_value('address', '') is None

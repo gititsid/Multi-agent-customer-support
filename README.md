@@ -31,7 +31,7 @@ flowchart TD
 | Step | What it does |
 |---|---|
 | `load_memory` | Loads this thread's memories: all of them from Postgres when there are 15 or fewer, otherwise a Pinecone search with the question. |
-| `router` | One structured LLM call picks the intent and extracts the order ID, topic, action, return reason and new address or phone. An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
+| `router` | One classification call picks the intent, topic, action and return reason (see [Router providers](#router-providers)). An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
 | `knowledge_agent` | Searches the PDF knowledge base (filtered by topic) and answers with citations. Product answers follow the no-medical-advice rules. |
 | `order_agent` | Order status, cancellation and delivery-detail changes, decided by the POL-CAN-03 rules. |
 | `returns_agent` | Returns and refunds, decided by the POL-RET-02 rules (7-day sealed returns, 48-hour damage claims, the First-Order Guarantee, Final Sale items and so on). |
@@ -49,6 +49,23 @@ what the customer said earlier in the conversation, greetings, and short general
 tips with no medical advice. The router sends everything else, such as "What is an LLM?" or "What is the
 capital of France?", to `out_of_scope`. The general prompt also declines unrelated questions, in case the
 router gets one wrong.
+
+### Router providers
+
+`ROUTER_PROVIDER` in `.env` picks how the router classifies each message:
+
+| Value | How it classifies |
+|---|---|
+| `llm` (default) | One structured LLM call, which also extracts the new address, pin code or phone number. |
+| `decision` | The Gemini Decisions API (`DECISION_MODEL`). It falls back to the LLM when intent confidence is below `DECISION_MIN_CONFIDENCE` (0.6), for one-message order changes, and on API errors. |
+| `decision_only` | The Decisions API alone, with no LLM call. The top choice is accepted at any confidence, and an API error routes the message to `general`. Phone numbers and pin codes are found with a regex; an address is always asked for in a follow-up message. |
+
+Customers usually ask for a change first ("I want to change my phone number") and give the details when
+asked. When `order_agent` asks for an order ID or a new value, it saves what it is waiting for in
+`state['awaiting']`. On the next turn, the router also decides whether the message answers that question
+(an extra yes/no question in the same Decisions call, or `answers_last_question` for the LLM). If it does,
+the pending request continues with the message as the detail, and `order_agent` validates it as usual. If
+the customer asks about something else, the message is routed normally and `awaiting` is cleared.
 
 ### Database round trips
 
@@ -116,18 +133,20 @@ Things to try:
 - "I opened the hair duo from BO-100008 and didn't like it" (First-Order Guarantee, capped at ₹349)
 - "Cancel BO-100001" (approval) and "Cancel BO-100004" (in transit: refuse at the doorstep)
 - "Change the phone on BO-100001 to 9820011223", or fix the address on BO-100004 (courier ticket)
+- "I want to change my phone number", then "BO-100001", then "98200 11223" (the bot asks for each detail)
 - "I got a rash after using the body lotion" (P1 safety ticket)
 - "I'm Alex and I have sensitive skin", then later "what do you know about me?"
 
 ## Check the live router
 
 ```bash
-uv run python scripts/check_router.py   # about 17 LLM calls
+uv run python scripts/check_router.py                 # ROUTER_PROVIDER from .env, about 22 calls
+uv run python scripts/check_router.py decision_only   # or llm / decision
 ```
 
 It sends labelled messages (off-topic, grooming, BareONN, policy, product, order, return, escalation and
-memory questions) to the real router and prints PASS or FAIL for each. Run it after changing
-`prompts.ROUTER` or the model.
+memory questions, plus replies to the order agent's follow-up questions) to the real router and prints
+PASS or FAIL for each. Run it after changing `prompts.ROUTER`, the router questions or the model.
 
 ## NeMo guardrails
 

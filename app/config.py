@@ -8,11 +8,16 @@ class Settings(BaseSettings):
     bedrock_chat_model: str = 'amazon.nova-lite-v1:0'
     bedrock_embed_model: str = 'amazon.titan-embed-text-v2:0'
 
-    llm_provider: str = 'groq'  # 'groq' or 'bedrock'
+    llm_provider: str = 'gemini'  # 'groq', 'gemini' or 'bedrock'
     groq_api_key: str = ''
     groq_model: str = 'openai/gpt-oss-120b'
     gemini_api_key: str = ''
+    gemini_chat_model: str = 'gemini-3.5-flash-lite'  # used when llm_provider is 'gemini'
     gemini_embed_model: str = 'gemini-embedding-001'
+    # 'llm' (structured chat call), 'decision' (Gemini Decisions API, LLM fallback) or 'decision_only' (no LLM)
+    router_provider: str = 'llm'
+    decision_model: str = 'gemini-decision-2'
+    decision_min_confidence: float = 0.6  # 'decision' mode: below this the router falls back to the LLM
     pinecone_api_key: str = ''
     pinecone_index: str = 'enterprise-multi-agent'
     kb_namespace: str = 'kb-v1'  # PDF knowledge base written by app.knowledge.ingest

@@ -121,23 +121,146 @@ button {
 }
 
 .events {
-  height: 280px;
+  height: 380px;
   overflow: auto;
-  font-size: 13px
+  font-size: 13px;
+  color: #64748b;
+  padding-right: 4px
 }
 
-.event {
-  border-left: 3px solid #2563eb;
-  padding: 9px 12px;
-  margin-bottom: 9px;
+.turn {
   background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px 12px 6px;
+  margin-bottom: 12px;
+  color: #16223b
+}
+
+.turn-head {
+  display: flex;
+  justify-content: space-between;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .05em;
+  text-transform: uppercase
+}
+
+.turn-label {
+  margin: 4px 0 8px;
+  font-weight: 500;
   overflow-wrap: anywhere
 }
 
-.event small {
-  display: block;
-  color: #64748b;
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+  border-left: 2px solid #e2e8f0
+}
+
+.step {
+  --c: #94a3b8;
+  position: relative;
+  padding: 5px 0 7px 10px
+}
+
+.step::before {
+  content: '';
+  position: absolute;
+  left: -19px;
+  top: 9px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 3px #f8fafc
+}
+
+.step.memory { --c: #7c3aed }
+.step.router { --c: #2563eb }
+.step.agent { --c: #059669 }
+.step.ok { --c: #16a34a }
+.step.approval, .step.escalation { --c: #ea580c }
+.step.warn { --c: #d97706 }
+.step.error { --c: #dc2626 }
+
+.step.pending::before {
+  animation: pulse 1.4s ease-in-out infinite
+}
+
+@keyframes pulse {
+  50% { opacity: .3 }
+}
+
+.step-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px
+}
+
+.step-title {
+  font-weight: 600;
+  color: var(--c)
+}
+
+.step-meta {
+  color: #94a3b8;
+  font-size: 11px;
+  white-space: nowrap
+}
+
+.step-text {
+  color: #334155;
+  margin-top: 1px;
+  overflow-wrap: anywhere
+}
+
+.step-note {
+  color: #94a3b8;
+  font-size: 12px;
+  margin-top: 3px;
+  overflow-wrap: anywhere
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
   margin-top: 5px
+}
+
+.fact {
+  background: #e2e8f0;
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 12px;
+  color: #334155
+}
+
+.fact b {
+  color: #64748b;
+  font-weight: 600;
+  margin-right: 4px
+}
+
+.step summary {
+  cursor: pointer;
+  color: #94a3b8;
+  font-size: 11px;
+  margin-top: 4px
+}
+
+.step pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere
 }
 
 .hint {
