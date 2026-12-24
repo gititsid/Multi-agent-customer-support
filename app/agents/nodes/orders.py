@@ -75,7 +75,7 @@ def order_agent(s):
     order = get_order(oid) if oid else None
     event(tid, 'order_agent', {'order_id': oid, 'found': bool(order), 'action': action})
     if not oid:
-        return {'answer': 'Please share your order ID. It looks like BO-100004.', 'awaiting': awaiting(action, 'order_id')}
+        return {'answer': 'Please share your order ID. It looks like BO-1000XX.', 'awaiting': awaiting(action, 'order_id')}
     if not order:
         return {'answer': f'I could not find order {oid}. Please check the order ID.',
                 'awaiting': awaiting(action, 'order_id')}
