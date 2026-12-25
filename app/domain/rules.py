@@ -277,8 +277,9 @@ def modification_eligibility(order, change):
     return Eligibility('ineligible', 'not_modifiable', f"Order {oid} can't be changed ({status}). {SUPPORT_CONTACT}")
 
 
-_ORDER_ID = re.compile(r'\bBO[- ]?\d{6}\b', re.I)
-_PHONE = re.compile(r'(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)')
+# ORDER_ID_PATTERN and PHONE_PATTERN are also used to keep order IDs and phone numbers out of memory notes.
+ORDER_ID_PATTERN = re.compile(r'\bBO[- ]?\d{6}\b', re.I)
+PHONE_PATTERN = re.compile(r'(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)')
 _PINCODE = re.compile(r'(?<!\d)[1-9]\d{2}\s?\d{3}(?!\d)')
 
 
@@ -288,8 +289,8 @@ def extract_new_value(change, text):
     text = (text or '').strip()
     if change == 'address':
         return text or None
-    pattern = {'phone': _PHONE, 'pincode': _PINCODE}.get(change)
-    match = pattern.search(_ORDER_ID.sub(' ', text)) if pattern else None
+    pattern = {'phone': PHONE_PATTERN, 'pincode': _PINCODE}.get(change)
+    match = pattern.search(ORDER_ID_PATTERN.sub(' ', text)) if pattern else None
     return match.group(0) if match else None
 
 

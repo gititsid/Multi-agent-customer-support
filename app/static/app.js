@@ -70,8 +70,14 @@ const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
 
 function describe(kind, d) {
   switch (kind) {
-    case 'memory_loaded':
-      return {title: 'Load memory', cls: 'memory', text: plural(d.count, 'memory', 'memories') + ' loaded', facts: [['from', d.strategy]]};
+    case 'memory_loaded': {
+      const fields = d.fields || [], notes = d.notes || 0;
+      return {
+        title: 'Load memory', cls: 'memory',
+        text: fields.length || notes ? 'Profile: ' + plural(fields.length, 'field', 'fields') + ', ' + plural(notes, 'note', 'notes') : 'Profile empty',
+        facts: [['fields', fields.map(words).join(', ')], ['summary', d.has_summary ? 'yes' : null]]
+      };
+    }
     case 'router':
       return {
         title: 'Router', cls: 'router', text: words(d.intent) + ' → ' + (AGENTS[d.intent] || 'Knowledge agent'),
@@ -79,7 +85,8 @@ function describe(kind, d) {
           ['action', ACTIONS[d.order_action]], ['order', d.order_id], ['topic', d.topic],
           ['reason', words(d.return_reason || d.escalation_reason)], ['opened', opened(d.opened)],
           ['pending question', d.awaiting_need ? (d.answers_last_question ? 'answered with ' + NEEDS[d.awaiting_need] : 'new request') : null],
-          ['new value', d.has_new_value ? 'found' : null]]
+          ['new value', d.has_new_value ? 'found' : null],
+          ['profile', (d.profile_fields || []).map(words).join(', ')], ['personal fact', d.personal_fact ? 'yes' : null]]
       };
     case 'router_fallback':
       return {
@@ -116,11 +123,14 @@ function describe(kind, d) {
       return {title: 'Human review', cls: d.decision === 'approved' ? 'ok' : 'warn', text: (REQUESTS[d.type] || words(d.type)) + ' for ' + d.order_id + ': ' + words(d.decision)};
     case 'guardrail_blocked':
       return {title: 'Guardrail', cls: 'error', text: 'Blocked: ' + d.reason};
-    case 'memory_updated':
+    case 'memory_updated': {
+      const fields = d.fields || [];
       return {
         title: 'Memory update', cls: 'memory', note: 'Background task after the reply',
-        text: [['added', d.added], ['updated', d.updated], ['deleted', d.deleted]].filter(([, n]) => n).map(([k, n]) => n + ' ' + k).join(', ')
+        text: [fields.length ? 'Saved ' + fields.map(words).join(', ') : '', d.summary ? 'summary updated' : ''].filter(Boolean).join(' · ') || 'No changes',
+        facts: [['notes', d.notes], ['LLM call', d.llm ? 'yes' : 'no']]
       };
+    }
     case 'memory_error':
       return {title: 'Memory update failed', cls: 'warn', text: d.error_type + ': ' + d.message, note: 'Background task after the reply'};
     case 'error':

@@ -62,6 +62,15 @@ def llm(monkeypatch):
 
 
 @pytest.fixture
+def memory_llm(monkeypatch):
+    """The separate model behind background memory updates (llm.memory_model)."""
+    from app.services import llm as llm_module
+    fake = FakeChatModel()
+    monkeypatch.setattr(llm_module, 'memory_model', lambda: fake)
+    return fake
+
+
+@pytest.fixture
 def gemini(monkeypatch):
     from app.services import embeddings
     fake = FakeGeminiClient()
@@ -78,8 +87,8 @@ def pinecone(monkeypatch):
 
 
 @pytest.fixture
-def fakes(llm, gemini, pinecone):
-    return SimpleNamespace(llm=llm, gemini=gemini, index=pinecone)
+def fakes(llm, memory_llm, gemini, pinecone):
+    return SimpleNamespace(llm=llm, memory_llm=memory_llm, gemini=gemini, index=pinecone)
 
 
 @pytest.fixture

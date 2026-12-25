@@ -36,6 +36,20 @@ class RouterDecision(BaseModel):
     escalation_reason: Literal['wants_human', 'safety', 'complaint', 'refund_delay', 'lost_parcel', 'other'] | None = None
     answers_last_question: bool = Field(False, description='True only if the latest message gives the detail the '
                                                            'assistant is waiting for')
+    # Profile facts the customer states about themselves in the LATEST message (saved to memory after the reply).
+    skin_type: Literal['oily', 'dry', 'combination', 'normal'] | None = Field(
+        None, description='Only if the latest message says what their own skin type is')
+    hair_type: Literal['straight', 'wavy', 'curly', 'coily'] | None = Field(
+        None, description='Only if the latest message says what their own hair type is')
+    sensitivity: Literal['sensitive_skin', 'acne_prone', 'fragrance', 'sensitive_scalp'] | None = Field(
+        None, description='Only if the latest message says they have this sensitivity')
+    contact_preference: Literal['call', 'sms', 'whatsapp', 'email'] | None = Field(
+        None, description='Only if the latest message says how they prefer to be contacted')
+    personal_fact: bool = Field(False, description='True if the latest message states another lasting fact about the '
+                                                   'customer, or asks to forget or correct something they shared')
+
+
+PROFILE_KEYS = ('skin_type', 'hair_type', 'sensitivity', 'contact_preference')
 
 
 def find_order_ids(text):
@@ -97,6 +111,40 @@ QUESTIONS = {
                                        'lost_parcel': 'Lost parcel.', 'other': 'Something else.'}},
 }
 
+# Asked in the same call: what the LATEST message says about the customer, for the background memory update.
+_NOT_STATED = 'The latest message does not say this about the customer, or only asks whether a product suits it.'
+PROFILE_QUESTIONS = {
+    'skin_type': {'type': 'choice', 'instructions': "What skin type does the customer's LATEST message say they have? "
+                                                    'Pick not_stated if they only ask whether a product suits a skin type.',
+                  'criteria': {'oily': 'Oily skin.', 'dry': 'Dry skin.', 'combination': 'Combination skin.',
+                               'normal': 'Normal skin.', 'not_stated': _NOT_STATED}},
+    'hair_type': {'type': 'choice', 'instructions': "What hair type does the customer's LATEST message say they have? "
+                                                    'Pick not_stated if they only ask whether a product suits a hair type.',
+                  'criteria': {'straight': 'Straight hair.', 'wavy': 'Wavy hair.', 'curly': 'Curly hair.',
+                               'coily': 'Coily or tightly curled hair.', 'not_stated': _NOT_STATED}},
+    'sensitivity': {'type': 'choice', 'instructions': "Which sensitivity does the customer's LATEST message say they have? "
+                                                      'Pick not_stated if they only ask whether a product suits it.',
+                    'criteria': {'sensitive_skin': 'Sensitive or easily irritated skin.',
+                                 'acne_prone': 'Acne-prone skin or frequent breakouts.',
+                                 'fragrance': 'Sensitive to fragrance or perfume.',
+                                 'sensitive_scalp': 'Sensitive or easily irritated scalp.', 'not_stated': _NOT_STATED}},
+    'contact_preference': {'type': 'choice',
+                           'instructions': "How does the customer's LATEST message say they prefer to be contacted?",
+                           'criteria': {'call': 'A phone call.', 'sms': 'SMS or text message.', 'whatsapp': 'WhatsApp.',
+                                        'email': 'Email.',
+                                        'not_stated': 'The latest message does not say how they prefer to be contacted.'}},
+    'personal_fact': {
+        'type': 'noul',
+        'instructions': "Does the customer's LATEST message state a lasting fact about themselves, other than skin type, "
+                        'hair type, sensitivity or contact channel, or ask to forget or correct something they shared? '
+                        'Examples: their name, an allergy or past reaction to an ingredient, an ongoing issue, a travel '
+                        'or delivery constraint, a good time for a callback. Facts in earlier messages do not count.',
+        'criteria': {'true_description': 'The latest message states such a fact, or asks to forget or correct one.',
+                     'false_description': 'The latest message only asks a question, greets, gives an order ID or order '
+                                          'details, or says nothing new about the customer.'}},
+}
+QUESTIONS.update(PROFILE_QUESTIONS)
+
 
 AWAITED_VALUES = {'phone': 'the new phone number', 'pincode': 'the new 6-digit pin code',
                   'address': 'the corrected delivery address'}
@@ -144,7 +192,22 @@ def _decision_from_api(prior, question, strict=False, awaiting=None):
         intent=intent, topic=a['topic'].choice, order_action=action, new_value=new_value,
         return_reason=a['return_reason'].choice if intent == 'returns' else None,
         opened=opened if intent == 'returns' else None,
-        escalation_reason=a['escalation_reason'].choice if intent == 'escalation' else None)
+        escalation_reason=a['escalation_reason'].choice if intent == 'escalation' else None,
+        **_profile_from_answers(a))
+
+
+def _profile_from_answers(a):
+    """Profile choices the Decisions API is confident about, plus the personal-fact gate. A missing answer is ignored.
+    The confidence floor applies in decision_only mode too, because a wrong value stays in memory."""
+    profile = {}
+    for key in PROFILE_KEYS:
+        answer = a.get(key)
+        choice = getattr(answer, 'choice', None)
+        if (choice in PROFILE_QUESTIONS[key]['criteria'] and choice != 'not_stated'
+                and getattr(answer, 'confidence', 0.0) >= settings.memory_min_confidence):
+            profile[key] = choice
+    profile['personal_fact'] = getattr(a.get('personal_fact'), 'noul', 0.0) >= 0.5
+    return profile
 
 
 def _llm_input(prior, question, awaiting):
@@ -197,12 +260,16 @@ def router(s):
     decision = _apply_awaiting(decision, awaiting, q)
     previous = awaiting.get('order_id') if decision.answers_last_question else None
     order_id = _pick_order_id(decision.order_id, q, prior, previous or s.get('order_id'))
-    fields = decision.model_dump(exclude={'order_id', 'new_value', 'answers_last_question'})
+    profile_update = {k: getattr(decision, k) for k in PROFILE_KEYS if getattr(decision, k)}
+    fields = decision.model_dump(exclude={'order_id', 'new_value', 'answers_last_question', 'personal_fact', *PROFILE_KEYS})
+    # The event names the profile fields but never their values.
     event(tid, 'router', {**fields, 'order_id': order_id, 'has_new_value': bool(decision.new_value),
                           'awaiting_need': awaiting['need'] if awaiting else None,
                           'answers_last_question': decision.answers_last_question,
+                          'profile_fields': sorted(profile_update), 'personal_fact': decision.personal_fact,
                           'classifier': used, 'classify_ms': classify_ms})
     return {**fields, 'new_value': decision.new_value, 'order_id': order_id,
+            'profile_update': profile_update, 'personal_fact': decision.personal_fact,
             # Reset per-turn results so nothing leaks from the previous turn's checkpoint.
             'order': None, 'passages': [], 'escalation': None, 'pending_action': None, 'decision': '', 'answer': '',
             'awaiting': None}

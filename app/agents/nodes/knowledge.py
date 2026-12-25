@@ -4,9 +4,11 @@ from app.agents import prompts
 from app.config import settings
 from app.db import event
 from app.services.llm import respond
+from app.services.memory import HISTORY_LIMIT, profile_text
 from app.services.vectorstore import search_knowledge
 
 PROMPTS = {'policy': prompts.POLICY, 'product': prompts.PRODUCT, 'general': prompts.GENERAL}
+ANSWER_CONTEXT_MESSAGES = 6  # recent messages shown to product and policy answers
 NOT_FOUND = ('I could not find a relevant BareONN policy in the knowledge base. '
              'You can ask me to connect you with a human specialist.')
 
@@ -24,10 +26,6 @@ def format_sources(passages, limit=3):
     return 'Sources: ' + '; '.join(f"{title} ({'; '.join('§' + s for s in sections)})" for title, sections in grouped.items())
 
 
-def customer_notes(s):
-    return '\n'.join(f'- {m}' for m in s.get('memories') or []) or '(none)'
-
-
 @rius.observe
 def knowledge_agent(s):
     q, tid = s['question'], s['thread_id']
@@ -42,10 +40,15 @@ def knowledge_agent(s):
     if intent != 'general' and not passages:
         return {'passages': [], 'answer': NOT_FOUND}
 
-    parts = [f'Customer notes (facts the customer shared earlier in this conversation):\n{customer_notes(s)}']
-    if intent == 'general':
-        prior = list(s.get('history') or [])[-10:]
-        parts.append(f'Recent conversation (oldest first):\n{prompts.transcript(prior)}')
+    parts = [f"Customer profile (what the customer told you in this conversation):\n{profile_text(s.get('profile'))}"]
+    summary = (s.get('profile') or {}).get('thread_summary')
+    if summary:
+        parts.append(f'Earlier conversation (summary):\n{summary}')
+    # General replies answer "what did I tell you?", so they see the whole loaded window; product and policy
+    # answers only need enough to resolve "it" or "that one".
+    recent = HISTORY_LIMIT if intent == 'general' else ANSWER_CONTEXT_MESSAGES
+    prior = list(s.get('history') or [])[-recent:]
+    parts.append(f'Recent conversation (oldest first):\n{prompts.transcript(prior)}')
     if passages:
         parts.append(f'Passages:\n{format_passages(passages)}')
     parts.append(f'Customer question:\n{q}')

@@ -1,7 +1,7 @@
 """One conversation through the HTTP API, covering every agent, with fake cloud services."""
 from app.agents.router import RouterDecision
 from app.db import get_order
-from app.services.memory import MemoryOperation, MemoryOperations
+from app.services.memory import MemoryUpdate
 from tests.fakes import add_kb_chunk
 
 
@@ -16,18 +16,19 @@ def route_by_keywords(call):
         return RouterDecision(intent='order', order_action='cancel')
     if 'rash' in q:
         return RouterDecision(intent='escalation', escalation_reason='safety')
-    return RouterDecision(intent='general')
+    return RouterDecision(intent='general', personal_fact='i am sid' in q)
 
 
 def remember_name(call):
-    if 'customer: hi, i am sid' in call.user.lower() and "Customer's name is Sid." not in call.user:
-        return MemoryOperations(operations=[MemoryOperation(op='add', content="Customer's name is Sid.")])
-    return MemoryOperations()
+    if 'customer: hi, i am sid' in call.user.lower() and 'Name: Sid' not in call.user:
+        return MemoryUpdate(name='Sid')
+    return MemoryUpdate()
 
 
 def test_a_full_support_conversation(client, fakes):
     add_kb_chunk(fakes.index, 'returns#0000', 'Standard returns are accepted within 7 calendar days of delivery.', 'returns')
-    fakes.llm.handle(RouterDecision, route_by_keywords).handle(MemoryOperations, remember_name)
+    fakes.llm.handle(RouterDecision, route_by_keywords)
+    fakes.memory_llm.handle(MemoryUpdate, remember_name)
     fakes.llm.reply('Hi Sid!', 'Sealed products can be returned within 7 days.', 'Your name is Sid.')
 
     def chat(question, thread=None):
@@ -61,8 +62,9 @@ def test_a_full_support_conversation(client, fakes):
 
     recall = chat('What is my name?', thread)
     assert recall['answer'] == 'Your name is Sid.'
-    assert "- Customer's name is Sid." in fakes.llm.calls_for(None)[-1].user
-    assert [m['content'] for m in client.get(f'/api/memory/{thread}').json()['memories']] == ["Customer's name is Sid."]
+    assert 'Name: Sid' in fakes.llm.calls_for(None)[-1].user
+    assert client.get(f'/api/memory/{thread}').json()['profile']['name'] == 'Sid'
+    assert not [c for c in fakes.index.calls if c[1] == 'thread-memory']  # memory never goes to Pinecone
 
     kinds = {e['kind'] for e in client.get(f'/api/events/{thread}').json()}
     assert {'memory_loaded', 'router', 'knowledge_agent', 'returns_agent', 'approval_decision',

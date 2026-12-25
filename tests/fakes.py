@@ -1,4 +1,4 @@
-"""In-memory stand-ins for the chat LLM, Gemini embeddings and Pinecone. They never use the network."""
+"""In-memory stand-ins for the chat and memory LLMs, Gemini embeddings and Pinecone. They never use the network."""
 import hashlib
 import math
 import re

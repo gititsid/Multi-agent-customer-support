@@ -1,5 +1,4 @@
 from app import db as app_db
-from app import main
 from app.agents.router import RouterDecision
 from app.db import buffer_events, connect, event, finish_turn
 
@@ -38,11 +37,25 @@ def test_a_general_turn_uses_two_app_database_round_trips(client, fakes, monkeyp
         return real()
 
     monkeypatch.setattr(app_db, 'connect', counting)
-    monkeypatch.setattr(main, 'extract_memory', lambda *args: None)
     fakes.llm.structured(RouterDecision, RouterDecision(intent='general'))
     response = client.post('/api/chat', json={'question': 'hello'})
     assert response.status_code == 200
-    assert len(checkouts) == 2  # turn_context + finish_turn; checkpoints use their own pool
+    # turn_context + finish_turn; checkpoints use their own pool, and "hello" needs no memory update.
+    assert len(checkouts) == 2
+
+
+def test_a_profile_choice_adds_one_background_write(client, fakes, monkeypatch):
+    checkouts = []
+    real = app_db.connect
+
+    def counting():
+        checkouts.append(1)
+        return real()
+
+    monkeypatch.setattr(app_db, 'connect', counting)
+    fakes.llm.structured(RouterDecision, RouterDecision(intent='general', skin_type='dry'))
+    client.post('/api/chat', json={'question': 'I have dry skin'})
+    assert len(checkouts) == 4  # turn_context + finish_turn, then save_memory + the memory_updated event
 
 
 def test_events_from_every_node_arrive_in_order(client, fakes):

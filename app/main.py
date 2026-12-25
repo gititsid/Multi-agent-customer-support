@@ -1,4 +1,4 @@
-"""FastAPI API: real cloud services, durable conversation, thread-scoped LLM memory."""
+"""FastAPI API: real cloud services, durable conversation, thread-scoped Postgres memory."""
 import uuid, logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,11 +10,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.config import settings
-from app.db import (init, connect, event, documents, escalations, history, memories,
+from app.db import (init, connect, event, documents, escalations, history, get_memory,
                     buffer_events, finish_turn, open_pool, close_pool, checkpoint_pool)
 from app.services import vectorstore
 from app.services.guardrails import validate
-from app.services.memory import extract_memory
+from app.services.memory import PROFILE_FIELDS, memory_job, normalise, update_memory
 from app.agents.graph import build
 
 
@@ -64,15 +64,15 @@ class ApprovalRequest(BaseModel):
     approved: bool
 
 def run(thread_id, graph_input):
-    """Run the graph and build the API response from its output, without reading the checkpoint back.
+    """Run the graph and return (API response, graph output), without reading the checkpoint back.
 
     durability='exit' saves the checkpoint once when the run ends or pauses at an approval, instead of
     after every node. A crash mid-turn loses only that turn, which the client sees as an error anyway.
     """
     out = workflow.invoke(graph_input, config={'configurable': {'thread_id': thread_id}}, durability='exit')
     if out.get('__interrupt__'):
-        return {'thread_id':thread_id,'status':'approval_required','approval':out['__interrupt__'][0].value}
-    return {'thread_id':thread_id,'status':'completed','answer':out.get('answer') or 'No response available.'}
+        return {'thread_id':thread_id,'status':'approval_required','approval':out['__interrupt__'][0].value}, out
+    return {'thread_id':thread_id,'status':'completed','answer':out.get('answer') or 'No response available.'}, out
 
 @app.get('/')
 def home(request: Request): return templates.TemplateResponse(request, 'index.html', {})
@@ -93,7 +93,7 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
         if old.interrupts:
             raise HTTPException(409,'Resolve pending human approval before sending another message.')
     started = datetime.now(timezone.utc)
-    result, blocked = None, False
+    result, out, blocked = None, None, False
     # Node events are buffered and saved with both messages in one write when the turn ends,
     # including when it fails or pauses for approval (then there is no reply yet).
     with buffer_events() as buffered:
@@ -104,7 +104,7 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
                 event(thread,'guardrail_blocked',{'reason':str(e)})
                 result, blocked = {'thread_id':thread,'status':'completed','answer':BLOCKED_REPLY}, True
             else:
-                result = run(thread, {'question':req.question,'thread_id':thread})
+                result, out = run(thread, {'question':req.question,'thread_id':thread})
         except Exception as e:
             logging.getLogger(__name__).exception('Chat workflow failed')
             event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
@@ -112,9 +112,11 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
             finish_turn(thread, buffered, user_msg=req.question, user_at=started, assistant_msg=_reply(result))
     if result is None:
         raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.')
-    if not blocked:
-        # Runs after the response is sent, so memory extraction adds no latency to the reply.
-        background_tasks.add_task(extract_memory, thread, req.question, result.get('answer', ''))
+    # Only turns where the router saw a new profile choice or another personal fact update memory. The update
+    # runs after the response is sent, so it adds no latency to the reply.
+    job = None if blocked else memory_job(out)
+    if job:
+        background_tasks.add_task(update_memory, thread, req.question, result.get('answer', ''), **job)
     return result
 
 
@@ -126,7 +128,7 @@ def approve(req: ApprovalRequest):
     result = None
     with buffer_events() as buffered:
         try:
-            result = run(req.thread_id, Command(resume={'approved':req.approved}))
+            result, _ = run(req.thread_id, Command(resume={'approved':req.approved}))  # approvals never update memory
         except Exception as e:
             logging.getLogger(__name__).exception('Approval workflow failed')
             event(req.thread_id,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
@@ -145,8 +147,7 @@ def events(thread_id: str):
 
 @app.get('/api/health')
 def health():
-    return {'ok':workflow is not None,'index':settings.pinecone_index,
-            'knowledge_namespace':settings.kb_namespace,'memory_namespace':settings.memory_namespace}
+    return {'ok':workflow is not None,'index':settings.pinecone_index,'knowledge_namespace':settings.kb_namespace}
 
 @app.get('/api/knowledge')
 def knowledge():
@@ -173,9 +174,10 @@ def conversation_history(thread_id: str): return history(thread_id)
 @app.get('/api/memory/{thread_id}')
 def memory_info(thread_id: str):
     # Never expose this unauthenticated in public deployments.
-    return {'thread_id':thread_id,
-            'memories':[{'id':m['id'],'content':m['content'],'updated_at':m['updated_at'].isoformat()} for m in memories(thread_id)],
-            'namespace':settings.memory_namespace,'index':settings.pinecone_index}
+    row = get_memory(thread_id)
+    p = normalise(row)
+    return {'thread_id':thread_id,'profile':{k:p[k] for k in PROFILE_FIELDS},'notes':p['notes'],
+            'thread_summary':p['thread_summary'],'updated_at':row['updated_at'].isoformat() if row else None}
 
 @app.get('/api/refund-requests/{thread_id}')
 def refund_requests(thread_id: str):

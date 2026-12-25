@@ -14,14 +14,15 @@ class Settings(BaseSettings):
     gemini_api_key: str = ''
     gemini_chat_model: str = 'gemini-3.5-flash-lite'  # used when llm_provider is 'gemini'
     gemini_embed_model: str = 'gemini-embedding-001'
+    memory_model: str = 'gemini-3.5-flash-lite'  # background memory updates, always on Gemini
     # 'llm' (structured chat call), 'decision' (Gemini Decisions API, LLM fallback) or 'decision_only' (no LLM)
     router_provider: str = 'llm'
     decision_model: str = 'gemini-decision-2'
     decision_min_confidence: float = 0.6  # 'decision' mode: below this the router falls back to the LLM
+    memory_min_confidence: float = 0.7  # Decisions API profile choices below this are not saved, in every mode
     pinecone_api_key: str = ''
     pinecone_index: str = 'enterprise-multi-agent'
-    kb_namespace: str = 'kb-v1'  # PDF knowledge base written by app.knowledge.ingest
-    memory_namespace: str = 'thread-memory'  # LLM-extracted memories, one vector per memory
+    kb_namespace: str = 'kb-v1'  # PDF knowledge base written by app.knowledge.ingest (memory lives in Postgres)
     pinecone_cloud: str = 'aws'
     pinecone_region: str = 'us-east-1'
     database_url: str = ''

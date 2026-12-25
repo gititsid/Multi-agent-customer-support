@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from app.config import settings
 from app.domain.rules import cancellation_eligibility, modification_eligibility, normalise_new_value, return_eligibility
@@ -104,12 +105,13 @@ CREATE TABLE IF NOT EXISTS action_requests(id UUID PRIMARY KEY,thread_id TEXT NO
   action_type TEXT NOT NULL,payload JSONB NOT NULL DEFAULT '{{}}',amount NUMERIC(12,2) NOT NULL DEFAULT 0,
   decision TEXT NOT NULL DEFAULT 'pending',created_at TIMESTAMPTZ DEFAULT now(),decided_at TIMESTAMPTZ);
 CREATE UNIQUE INDEX IF NOT EXISTS action_requests_one_pending ON action_requests(thread_id,order_id,action_type) WHERE decision='pending';
-CREATE TABLE IF NOT EXISTS memories(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,content TEXT NOT NULL,
-  created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
-CREATE INDEX IF NOT EXISTS memories_thread ON memories(thread_id);
+CREATE TABLE IF NOT EXISTS thread_memory(thread_id TEXT PRIMARY KEY,customer_id TEXT,name TEXT,skin_type TEXT,hair_type TEXT,
+  sensitivities JSONB NOT NULL DEFAULT '[]',contact_preference TEXT,notes JSONB NOT NULL DEFAULT '[]',
+  thread_summary TEXT,summary_upto TIMESTAMPTZ,updated_at TIMESTAMPTZ DEFAULT now());
 """
-# The older refund_requests, memory_facts and knowledge_documents tables are no longer used.
+# The older refund_requests, memory_facts, memories and knowledge_documents tables are no longer used.
 # They are not created any more, but existing ones are left untouched.
+# thread_memory.customer_id is reserved for a future verified login; no code reads or writes it yet.
 
 
 def migrate():
@@ -202,18 +204,42 @@ def history(thread,limit=12):
     with connect() as c:return list(reversed(c.execute('SELECT role,content FROM messages WHERE thread_id=%s ORDER BY created_at DESC,id DESC LIMIT %s',(thread,limit)).fetchall()))
 
 
-def turn_context(thread_id, memory_limit=16, history_limit=10):
-    """Everything a turn needs from Postgres in one round trip: the thread's memories (oldest first, at
-    most memory_limit) and its last history_limit messages (oldest first)."""
+_MEMORY_JSON = ("(SELECT row_to_json(r) FROM (SELECT name,skin_type,hair_type,sensitivities,contact_preference,notes,thread_summary "
+                "FROM thread_memory WHERE thread_id=%(t)s) r)")
+# Messages after this are not in thread_summary yet.
+_SUMMARY_UPTO = "coalesce((SELECT summary_upto FROM thread_memory WHERE thread_id=%(t)s),'-infinity'::timestamptz)"
+
+
+def turn_context(thread_id, history_limit=10):
+    """Everything a turn needs from Postgres in one round trip: the thread's memory row (or None), its last
+    history_limit messages (oldest first) and how many of its messages are not in the summary yet."""
     with connect() as c:
         row = c.execute(
-            "SELECT (SELECT coalesce(json_agg(json_build_object('id',m.id::text,'content',m.content) ORDER BY m.created_at,m.id),'[]') "
-            "        FROM (SELECT id,content,created_at FROM memories WHERE thread_id=%(t)s ORDER BY created_at,id LIMIT %(ml)s) m) AS memories,"
+            f"SELECT {_MEMORY_JSON} AS memory,"
             "       (SELECT coalesce(json_agg(json_build_object('role',h.role,'content',h.content) ORDER BY h.created_at,h.id),'[]') "
             "        FROM (SELECT id,role,content,created_at FROM messages WHERE thread_id=%(t)s "
-            "              ORDER BY created_at DESC,id DESC LIMIT %(hl)s) h) AS history",
-            {'t': thread_id, 'ml': memory_limit, 'hl': history_limit}).fetchone()
-    return {'memories': row['memories'], 'history': row['history']}
+            "              ORDER BY created_at DESC,id DESC LIMIT %(hl)s) h) AS history,"
+            f"       (SELECT count(*) FROM messages WHERE thread_id=%(t)s AND created_at>{_SUMMARY_UPTO}) AS unsummarised",
+            {'t': thread_id, 'hl': history_limit}).fetchone()
+    return {'memory': row['memory'], 'history': row['history'], 'unsummarised': row['unsummarised']}
+
+
+def memory_for_update(thread_id, keep=10):
+    """A thread's memory row (or None) and its summary backlog, in one round trip.
+
+    The backlog is the messages not in thread_summary yet, except the newest `keep`, oldest first, as
+    {role, content, created_at}. created_at is ISO text that Postgres reads back exactly, so the last one can
+    be saved as summary_upto."""
+    with connect() as c:
+        row = c.execute(
+            f"SELECT {_MEMORY_JSON} AS memory,"
+            "       (SELECT coalesce(json_agg(json_build_object('role',b.role,'content',b.content,'created_at',b.created_at) "
+            "                                 ORDER BY b.created_at,b.id),'[]') "
+            "        FROM (SELECT id,role,content,created_at FROM messages "
+            f"              WHERE thread_id=%(t)s AND created_at>{_SUMMARY_UPTO} "
+            "              ORDER BY created_at DESC,id DESC OFFSET %(keep)s) b) AS backlog",
+            {'t': thread_id, 'keep': keep}).fetchone()
+    return row['memory'], row['backlog']
 
 
 def get_document(slug):
@@ -256,26 +282,46 @@ def is_first_order(order):
     with connect() as c:return _is_first_order(c, order)
 
 
-def memories(thread_id, limit=None):
-    """A thread's long-term memories, oldest first."""
+# Columns save_memory may write (thread_id and customer_id never come from a caller's keys).
+MEMORY_COLUMNS = ('name', 'skin_type', 'hair_type', 'sensitivities', 'contact_preference', 'notes',
+                  'thread_summary', 'summary_upto')
+_JSONB_MEMORY_COLUMNS = {'sensitivities', 'notes'}
+
+
+def get_memory(thread_id):
+    """A thread's memory row, or None if nothing has been saved yet."""
+    with connect() as c:return c.execute('SELECT * FROM thread_memory WHERE thread_id=%s',(thread_id,)).fetchone()
+
+
+def save_memory(thread_id, changes, add_sensitivity=None):
+    """Create or update a thread's memory row in one statement and return it (None if there was nothing to save).
+
+    Only the keys in `changes` are written; None clears a column (an empty list for the JSONB lists).
+    add_sensitivity appends one value to sensitivities unless it is already there, atomically.
+    """
+    unknown = set(changes) - set(MEMORY_COLUMNS)
+    if unknown:
+        raise ValueError(f'Unknown memory columns: {sorted(unknown)}')
+    if add_sensitivity is not None and 'sensitivities' in changes:
+        raise ValueError('Pass sensitivities or add_sensitivity, not both')
+    if not changes and add_sensitivity is None:
+        return None
+    columns = [k for k in MEMORY_COLUMNS if k in changes]
+    params = [Jsonb(changes[k] or []) if k in _JSONB_MEMORY_COLUMNS else changes[k] for k in columns]
+    names = [sql.Identifier(k) for k in columns]
+    values = [sql.Placeholder()] * len(columns)
+    updates = [sql.SQL('{0}=EXCLUDED.{0}').format(sql.Identifier(k)) for k in columns]
+    if add_sensitivity is not None:
+        names.append(sql.Identifier('sensitivities'))
+        values.append(sql.SQL('jsonb_build_array(%s::text)'))
+        updates.append(sql.SQL('sensitivities=CASE WHEN thread_memory.sensitivities @> EXCLUDED.sensitivities '
+                               'THEN thread_memory.sensitivities ELSE thread_memory.sensitivities || EXCLUDED.sensitivities END'))
+        params.append(add_sensitivity)
+    query = sql.SQL('INSERT INTO thread_memory(thread_id,{names}) VALUES(%s,{values}) '
+                    'ON CONFLICT (thread_id) DO UPDATE SET {updates},updated_at=now() RETURNING *').format(
+        names=sql.SQL(',').join(names), values=sql.SQL(',').join(values), updates=sql.SQL(',').join(updates))
     with connect() as c:
-        return c.execute('SELECT id::text AS id,content,updated_at FROM memories WHERE thread_id=%s ORDER BY created_at,id LIMIT %s',
-                         (thread_id,limit)).fetchall()
-
-
-def add_memory(thread_id, content):
-    memory_id=uuid.uuid4()
-    with connect() as c:c.execute('INSERT INTO memories(id,thread_id,content) VALUES(%s,%s,%s)',(memory_id,thread_id,content))
-    return str(memory_id)
-
-
-def update_memory(memory_id, thread_id, content):
-    with connect() as c:
-        c.execute('UPDATE memories SET content=%s,updated_at=now() WHERE id=%s AND thread_id=%s',(content,memory_id,thread_id))
-
-
-def delete_memory(memory_id, thread_id):
-    with connect() as c:c.execute('DELETE FROM memories WHERE id=%s AND thread_id=%s',(memory_id,thread_id))
+        return c.execute(query, [thread_id, *params]).fetchone()
 
 
 def record_action_request(thread_id, order_id, action_type, amount, payload):

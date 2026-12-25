@@ -8,15 +8,22 @@ from app.config import settings
 from app.domain.rules import normalise_new_value
 
 
-def _ans(reply=None, **choices):
-    """Fake Decisions answers. reply is P(true) for the yes/no reply_to_prompt question, when it was asked."""
+def _noul(p):
+    return SimpleNamespace(noul=p, confidence=max(p, 1 - p))
+
+
+def _ans(reply=None, personal_fact=0.0, **choices):
+    """Fake Decisions answers. reply is P(true) for the yes/no reply_to_prompt question, when it was asked;
+    personal_fact is P(true) for the personal-fact gate."""
     base = {'intent': 'general', 'topic': 'none', 'order_action': 'status', 'return_reason': 'unknown',
-            'opened': 'not_stated', 'escalation_reason': 'other'}
+            'opened': 'not_stated', 'escalation_reason': 'other', 'skin_type': 'not_stated', 'hair_type': 'not_stated',
+            'sensitivity': 'not_stated', 'contact_preference': 'not_stated'}
     base.update(choices)
     conf = base.pop('confidence', 0.95) if 'confidence' in base else 0.95
     answers = {k: SimpleNamespace(choice=v, confidence=conf) for k, v in base.items()}
+    answers['personal_fact'] = _noul(personal_fact)
     if reply is not None:
-        answers['reply_to_prompt'] = SimpleNamespace(noul=reply, confidence=max(reply, 1 - reply))
+        answers['reply_to_prompt'] = _noul(reply)
     return answers
 
 
@@ -175,3 +182,86 @@ def test_hybrid_mode_answers_an_awaited_reply_without_the_llm(fakes, monkeypatch
     out = r.router(_turn('9820011223', PHONE_VALUE, 'BO-100001'))
     assert (out['order_action'], out['new_value']) == ('modify_phone', '9820011223')
     assert not fakes.llm.calls
+
+
+# Profile choices and the personal-fact gate, asked in the same Decisions call
+
+def test_every_call_asks_the_profile_questions(strict, fakes, monkeypatch):
+    sent = _scripted(monkeypatch, _ans())
+    r.router(_turn('hello'))
+    assert {'skin_type', 'hair_type', 'sensitivity', 'contact_preference', 'personal_fact'} <= set(sent[0])
+    assert sent[0]['personal_fact']['type'] == 'noul'
+    assert all('not_stated' in sent[0][k]['criteria'] for k in r.PROFILE_KEYS)
+
+
+def test_a_confident_profile_choice_is_returned_for_memory(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product', skin_type='oily', contact_preference='whatsapp'))
+    out = r.router(_turn('I have oily skin, message me on WhatsApp'))
+    assert out['profile_update'] == {'skin_type': 'oily', 'contact_preference': 'whatsapp'}
+    assert out['personal_fact'] is False and not fakes.llm.calls
+
+
+def test_a_low_confidence_profile_choice_is_dropped_even_in_decision_only(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product', skin_type='oily', confidence=0.6))
+    out = r.router(_turn('is it ok for oily skin?'))
+    assert out['intent'] == 'product' and out['profile_update'] == {}
+
+
+def test_not_stated_saves_nothing(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product'))
+    assert r.router(_turn('is the face wash okay for oily skin?'))['profile_update'] == {}
+
+
+def test_the_personal_fact_gate(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(personal_fact=0.8))
+    assert r.router(_turn("Hi, I'm Sid"))['personal_fact'] is True
+    _scripted(monkeypatch, _ans(personal_fact=0.3))
+    assert r.router(_turn("What's my name?"))['personal_fact'] is False
+
+
+def test_missing_profile_answers_are_ignored(strict, fakes, monkeypatch):
+    answers = _ans(intent='policy')
+    for key in ('skin_type', 'hair_type', 'sensitivity', 'contact_preference', 'personal_fact'):
+        del answers[key]
+    _scripted(monkeypatch, answers)
+    out = r.router(_turn('what is the return window?'))
+    assert (out['intent'], out['profile_update'], out['personal_fact']) == ('policy', {}, False)
+
+
+def test_an_unknown_profile_choice_is_ignored(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product', skin_type='scaly'))
+    out = r.router(_turn('hmm'))
+    assert (out['intent'], out['profile_update']) == ('product', {})
+
+
+def test_an_awaited_reply_carries_no_profile_data(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(reply=0.9, skin_type='oily', personal_fact=0.9))
+    out = r.router(_turn('98200 11223', PHONE_VALUE, 'BO-100001'))
+    assert out['order_action'] == 'modify_phone'
+    assert (out['profile_update'], out['personal_fact']) == ({}, False)
+
+
+def test_the_router_event_names_profile_fields_without_values(strict, fakes, monkeypatch):
+    logged = []
+    monkeypatch.setattr(r, 'event', lambda tid, kind, detail: logged.append((kind, detail)))
+    _scripted(monkeypatch, _ans(intent='product', skin_type='oily', personal_fact=0.9))
+    r.router(_turn('I have oily skin and I am allergic to menthol'))
+    [(kind, detail)] = logged
+    assert (detail['profile_fields'], detail['personal_fact']) == (['skin_type'], True)
+    assert 'oily' not in str(detail)
+
+
+def test_when_decisions_defers_the_llm_profile_values_are_used(fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product', skin_type='dry', confidence=0.3))
+    fakes.llm.structured(RouterDecision, RouterDecision(intent='product', skin_type='oily', personal_fact=True))
+    out = r.router(_turn('I have oily skin'))
+    assert (out['profile_update'], out['personal_fact']) == ({'skin_type': 'oily'}, True)
+
+
+def test_profile_values_match_across_the_llm_router_decisions_and_memory():
+    from typing import get_args
+    from app.services.memory import CHOICES
+    for key in r.PROFILE_KEYS:
+        literal, _ = get_args(RouterDecision.model_fields[key].annotation)  # Literal[...] | None
+        decisions = set(r.PROFILE_QUESTIONS[key]['criteria']) - {'not_stated'}
+        assert set(get_args(literal)) == decisions == set(CHOICES[key]), key

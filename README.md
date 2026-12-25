@@ -30,17 +30,45 @@ flowchart TD
 
 | Step | What it does |
 |---|---|
-| `load_memory` | Loads this thread's memories: all of them from Postgres when there are 15 or fewer, otherwise a Pinecone search with the question. |
-| `router` | One classification call picks the intent, topic, action and return reason (see [Router providers](#router-providers)). An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
-| `knowledge_agent` | Searches the PDF knowledge base (filtered by topic) and answers with citations. Product answers follow the no-medical-advice rules. |
+| `load_memory` | Loads this thread's memory row (profile, notes, summary) and its last 10 messages from Postgres in one query. |
+| `router` | One classification call picks the intent, topic, action and return reason (see [Router providers](#router-providers)). The same call reads profile facts for [memory](#memory). An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
+| `knowledge_agent` | Searches the PDF knowledge base (filtered by topic) and answers with citations, using the customer's profile and summary. Product and policy answers also see the last 6 messages, general replies the last 10. Product answers follow the no-medical-advice rules. |
 | `order_agent` | Order status, cancellation and delivery-detail changes, decided by the POL-CAN-03 rules. |
 | `returns_agent` | Returns and refunds, decided by the POL-RET-02 rules (7-day sealed returns, 48-hour damage claims, the First-Order Guarantee, Final Sale items and so on). |
 | `approval` | Pauses the graph with `interrupt` until a reviewer approves or rejects. The policy is checked again before the order changes. |
 | `escalation_agent` | Opens or updates a ticket (`TKT-10001`, priority P1 to P3 per POL-ESC-06). Skin reactions get the mandatory safety reply. |
 | `out_of_scope_agent` | Fixed polite reply, with no answer-LLM call, for questions unrelated to BareONN. |
 
-After the reply is sent, a background task asks the LLM which facts to add, update or delete in the
-thread's memory (`app/services/memory.py`).
+After the reply is sent, a background task updates the thread's memory when the turn needs it (see [Memory](#memory)).
+
+### Memory
+
+Memory is kept per conversation (`thread_id`) in one Postgres row, `thread_memory`. Pinecone holds only the
+knowledge base.
+
+| Part | Filled by |
+|---|---|
+| `skin_type`, `hair_type`, `sensitivities`, `contact_preference` | The router, in its existing call. Values come from fixed lists. With the Decisions API, a value is saved only at confidence `MEMORY_MIN_CONFIDENCE` (0.7) or higher. |
+| `name` and up to 12 `notes` (an allergy, an ongoing issue, a travel or delivery constraint, a callback time) | The memory model, only when the router's yes/no personal-fact question says the message states such a fact. |
+| `thread_summary` | The memory model, for messages older than the last 10. |
+
+`load_memory` reads the row with the recent messages. The knowledge agent puts the profile and the summary
+into product, policy and general prompts. After the reply, `app/services/memory.py` updates the row:
+
+- Most turns (order IDs, greetings, policy questions) make no memory call and no write.
+- A new profile choice, such as "I have oily skin", is one database write with no LLM call.
+- A personal fact, such as "I'm Sid" or "I'm allergic to menthol", makes one call to `MEMORY_MODEL`. That
+  model is always Gemini, whatever `LLM_PROVIDER` is. The same call folds any waiting old messages into the
+  summary.
+- In long chats, one call updates the summary once 8 messages are waiting outside the 10-message window,
+  about every 4 turns.
+
+Notes never keep order IDs, phone numbers or email addresses, and trace events name the fields that changed
+but never their values. If `LLM_PROVIDER=gemini` uses the same model as `MEMORY_MODEL`, memory calls share
+its quota.
+
+Memory is per thread because the app doesn't verify who the customer is. `thread_memory.customer_id` is
+reserved for a future verified login and nothing uses it yet.
 
 ### What the bot answers
 
@@ -73,7 +101,7 @@ The Render database is far away: opening a connection takes about 2 s and each q
 
 - `app/db.py` keeps an app-side connection pool (`psycopg_pool`) in autocommit mode, so a query costs one
   round trip and no reconnect. LangGraph's checkpointer has its own small pool.
-- `load_memory` loads the thread's memories and recent messages in one query.
+- `load_memory` loads the thread's memory row and recent messages in one query.
 - Trace events are buffered during a turn and saved, with the user message and reply, in one statement.
 - The graph runs with `durability='exit'`, so the checkpoint is written once per turn (or when it pauses
   for approval) instead of after every node.
@@ -91,8 +119,8 @@ uv sync
 
 `.env` needs at least `DATABASE_URL`, `GROQ_API_KEY` (or `LLM_PROVIDER=bedrock` with AWS credentials),
 `GEMINI_API_KEY` and `PINECONE_API_KEY`. Optional settings are in `app/config.py`, including
-`PINECONE_INDEX`, `KB_NAMESPACE` (default `kb-v1`), `MEMORY_NAMESPACE` (default `thread-memory`) and
-`ENABLE_NEMO`.
+`PINECONE_INDEX`, `KB_NAMESPACE` (default `kb-v1`), `MEMORY_MODEL` (default `gemini-3.5-flash-lite`),
+`MEMORY_MIN_CONFIDENCE` (default 0.7) and `ENABLE_NEMO`.
 
 ## Load the knowledge base
 
@@ -117,6 +145,18 @@ uv run uvicorn app.main:app --reload
 Open http://127.0.0.1:8000. Startup creates missing tables and columns and seeds any missing demo
 orders. It never drops data.
 
+## Removing old memory data
+
+Earlier versions also stored memories in the Pinecone namespace `thread-memory` and the Postgres table
+`memories`. Nothing reads them now, and the app never deletes them. To clean up by hand:
+
+1. In the Pinecone console, open your `PINECONE_INDEX` (`enterprise-multi-agent` by default). Check that
+   the vectors in the `thread-memory` namespace have `thread_id` metadata and no `doc_slug`.
+2. Delete only the `thread-memory` namespace. Never delete the index or the `kb-v1` namespace: they hold
+   the knowledge base.
+3. Remove `MEMORY_NAMESPACE` from `.env` if it is there.
+4. Optionally, drop the unused table with `DROP TABLE memories;`.
+
 ## Demo orders
 
 `data/orders.json` has 13 orders, each set up for one scenario (see its `scenario` field). Delivery dates
@@ -135,18 +175,20 @@ Things to try:
 - "Change the phone on BO-100001 to 9820011223", or fix the address on BO-100004 (courier ticket)
 - "I want to change my phone number", then "BO-100001", then "98200 11223" (the bot asks for each detail)
 - "I got a rash after using the body lotion" (P1 safety ticket)
-- "I'm Alex and I have sensitive skin", then later "what do you know about me?"
+- "I'm Alex and I have sensitive skin", then later "what do you know about me?" (`/api/memory/{thread_id}`
+  shows what was saved)
+- "I have oily skin, which face wash should I use?" (saved with no extra LLM call; see the trace)
 
 ## Check the live router
 
 ```bash
-uv run python scripts/check_router.py                 # ROUTER_PROVIDER from .env, about 22 calls
+uv run python scripts/check_router.py                 # ROUTER_PROVIDER from .env, about 27 calls
 uv run python scripts/check_router.py decision_only   # or llm / decision
 ```
 
 It sends labelled messages (off-topic, grooming, BareONN, policy, product, order, return, escalation and
-memory questions, plus replies to the order agent's follow-up questions) to the real router and prints
-PASS or FAIL for each. Run it after changing `prompts.ROUTER`, the router questions or the model.
+memory questions, profile facts for memory, plus replies to the order agent's follow-up questions) to the
+real router and prints PASS or FAIL for each. Run it after changing `prompts.ROUTER`, the router questions or the model.
 
 ## NeMo guardrails
 
@@ -156,7 +198,7 @@ that check for about one second per message.
 
 ## Tests
 
-The tests fake the LLM, Gemini and Pinecone, and use a real Postgres that they empty between tests.
+The tests fake the chat and memory LLMs, Gemini and Pinecone, and use a real Postgres that they empty between tests.
 Point `TEST_DATABASE_URL` at a disposable database; tests that need it are skipped when it is unset, and
 the suite refuses to run if it matches `DATABASE_URL`.
 
@@ -172,7 +214,7 @@ TEST_DATABASE_URL=postgresql://postgres@localhost:5432/bareonn_test uv run pytes
 | `POST /api/chat` | `{question, thread_id?}`. Returns `completed` with an answer, or `approval_required` with the request. |
 | `POST /api/approve` | `{thread_id, approved}` resumes a paused conversation. |
 | `GET /api/events/{thread_id}` | Every node's trace events. |
-| `GET /api/memory/{thread_id}` | The thread's memories. |
+| `GET /api/memory/{thread_id}` | The thread's profile, notes and summary. |
 | `GET /api/escalations` | Latest tickets. |
 | `GET /api/knowledge`, `/api/orders`, `/api/refund-requests/{thread_id}`, `/api/history/{thread_id}`, `/api/health` | Inspection. |
 

@@ -16,7 +16,8 @@ class State(TypedDict, total=False):
     opened: bool | None
     escalation_reason: str | None
     # Context and results for the current turn
-    memories: list[str]  # long-term memories for this thread, loaded first
+    profile: dict  # this thread's memory (app.services.memory.normalise), loaded first
+    summary_due: bool  # enough old messages are waiting for the background task to update the summary
     history: list[dict]  # earlier messages of this thread, oldest first ({'role', 'content'})
     order: dict | None
     passages: list[dict]
@@ -25,5 +26,9 @@ class State(TypedDict, total=False):
     # {'action', 'need': 'order_id' | 'value', 'order_id'} when order_agent asked the customer for a detail.
     # Saved in the checkpoint; the router reads it on the next turn and then clears it.
     awaiting: dict | None
+    # Set by the router for the background memory update: profile choices stated in this message
+    # ({'skin_type': 'oily', ...}) and whether it states another personal fact for the memory model.
+    profile_update: dict
+    personal_fact: bool
     decision: str
     answer: str

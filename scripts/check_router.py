@@ -1,9 +1,10 @@
-"""Check the real router against labelled messages. Makes one router call per message (about 22).
+"""Check the real router against labelled messages. Makes one router call per message (about 27).
 
     uv run python scripts/check_router.py [llm|decision|decision_only]
 The optional argument picks the router provider (default: ROUTER_PROVIDER). Nothing is written to the database.
 
-Exits with status 1 if any message gets the wrong intent (or wrong order action / return reason / follow-up handling).
+Exits with status 1 if any message gets the wrong intent (or wrong order action / return reason / follow-up
+handling / profile field / personal-fact gate).
 """
 import sys
 import time
@@ -29,13 +30,19 @@ CASES = [
     ("What's my name?", 'general', {}),
     ('What is the return window?', 'policy', {}),
     ('Do you offer cash on delivery?', 'policy', {}),
-    ('Is the face wash okay for oily skin?', 'product', {}),
-    ('Where is BO-100004?', 'order', {'order_action': 'status'}),
+    ('Is the face wash okay for oily skin?', 'product', {'skin_type': None, 'personal_fact': False}),
+    ('Where is BO-100004?', 'order', {'order_action': 'status', 'personal_fact': False}),
     ('Please cancel BO-100001', 'order', {'order_action': 'cancel'}),
     ('I want to return BO-100007, it is still sealed, I changed my mind', 'returns',
      {'return_reason': 'change_of_mind', 'opened': False}),
     ('I got a rash after using the body lotion', 'escalation', {'escalation_reason': 'safety'}),
     ('Let me talk to a real person', 'escalation', {'escalation_reason': 'wants_human'}),
+    # Profile choices and the personal-fact gate for memory (asking about a skin type is not stating it).
+    ('I have oily skin, which face wash should I use?', 'product', {'skin_type': 'oily'}),
+    ("Hi, I'm Sid", 'general', {'personal_fact': True}),
+    ("What's my name?", 'general', {'personal_fact': False}),
+    ("I'm allergic to menthol, does the beard oil contain it?", 'product', {'personal_fact': True}),
+    ('Just so you know, I prefer WhatsApp over phone calls', 'general', {'contact_preference': 'whatsapp'}),
 ]
 
 
