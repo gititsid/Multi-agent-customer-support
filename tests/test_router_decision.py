@@ -12,9 +12,9 @@ def _noul(p):
     return SimpleNamespace(noul=p, confidence=max(p, 1 - p))
 
 
-def _ans(reply=None, personal_fact=0.0, **choices):
+def _ans(reply=None, personal_fact=0.0, dispute=None, **choices):
     """Fake Decisions answers. reply is P(true) for the yes/no reply_to_prompt question, when it was asked;
-    personal_fact is P(true) for the personal-fact gate."""
+    personal_fact is P(true) for the personal-fact gate; dispute is P(true) for disputes_answer, when it was asked."""
     base = {'intent': 'general', 'topic': 'none', 'order_action': 'status', 'return_reason': 'unknown',
             'opened': 'not_stated', 'escalation_reason': 'other', 'skin_type': 'not_stated', 'hair_type': 'not_stated',
             'sensitivity': 'not_stated', 'contact_preference': 'not_stated'}
@@ -24,6 +24,8 @@ def _ans(reply=None, personal_fact=0.0, **choices):
     answers['personal_fact'] = _noul(personal_fact)
     if reply is not None:
         answers['reply_to_prompt'] = _noul(reply)
+    if dispute is not None:
+        answers['disputes_answer'] = _noul(dispute)
     return answers
 
 
@@ -115,8 +117,8 @@ ADDRESS_VALUE = {'action': 'modify_address', 'need': 'value', 'order_id': 'BO-10
 PHONE_ORDER_ID = {'action': 'modify_phone', 'need': 'order_id', 'order_id': None}
 
 
-def _turn(question, awaiting=None, order_id=''):
-    return {'question': question, 'thread_id': 't', 'history': [], 'awaiting': awaiting, 'order_id': order_id}
+def _turn(question, awaiting=None, order_id='', history=()):
+    return {'question': question, 'thread_id': 't', 'history': list(history), 'awaiting': awaiting, 'order_id': order_id}
 
 
 def _scripted(monkeypatch, answers):
@@ -182,6 +184,85 @@ def test_hybrid_mode_answers_an_awaited_reply_without_the_llm(fakes, monkeypatch
     out = r.router(_turn('9820011223', PHONE_VALUE, 'BO-100001'))
     assert (out['order_action'], out['new_value']) == ('modify_phone', '9820011223')
     assert not fakes.llm.calls
+
+
+# Disputes: the customer disagrees with the assistant's last reply, so the case goes to a human
+
+REFUSAL = ('Wrong-item claims must be reported within 48 hours of delivery. Order BO-100009 was delivered '
+           '20 days ago, so it can no longer be claimed.')
+AFTER_REFUSAL = [{'role': 'user', 'content': 'I got the wrong item in BO-100009'},
+                 {'role': 'assistant', 'content': REFUSAL}]
+
+
+def test_dispute_question_is_sent_only_after_an_assistant_reply(strict, fakes, monkeypatch):
+    sent = _scripted(monkeypatch, _ans(intent='general'))
+    r.router(_turn('hello'))
+    r.router(_turn('hello', history=[{'role': 'user', 'content': 'hi'}]))
+    r.router(_turn('you sure?', history=AFTER_REFUSAL))
+    assert 'disputes_answer' not in sent[0] and 'disputes_answer' not in sent[1]
+    question = sent[2]['disputes_answer']
+    assert question['type'] == 'noul' and 'Wrong-item claims must be reported' in question['instructions']
+
+
+@pytest.mark.parametrize('mode', ['decision', 'decision_only'])
+def test_a_dispute_goes_to_escalation_as_an_offer(mode, fakes, monkeypatch):
+    monkeypatch.setattr(settings, 'router_provider', mode)
+    # Low intent confidence: the dispute still wins, with no LLM fallback.
+    _scripted(monkeypatch, _ans(intent='returns', return_reason='wrong_item', confidence=0.3, dispute=0.9))
+    out = r.router(_turn('No it was delivered yesterday only', order_id='BO-100009', history=AFTER_REFUSAL))
+    assert (out['intent'], out['escalation_reason'], out['order_id']) == ('escalation', 'complaint', 'BO-100009')
+    assert (out['escalation']['reason'], out['escalation']['offer']) == ('complaint', True)
+    assert 'Wrong-item claims must be reported' in out['escalation']['summary']
+    assert 'No it was delivered yesterday only' in out['escalation']['summary']
+    assert r.route(out) == 'escalation_agent' and not fakes.llm.calls
+
+
+DISPUTE_OFFER = {'action': 'dispute', 'need': 'confirm', 'order_id': 'BO-100009',
+                 'summary': "Customer disputes: 'Wrong-item claims…'. Customer said: 'No it was yesterday'"}
+AFTER_OFFER = [*AFTER_REFUSAL, {'role': 'user', 'content': 'No it was yesterday'},
+               {'role': 'assistant', 'content': 'Would you like me to raise a ticket?'}]
+
+
+def test_the_offer_question_asks_whether_the_customer_accepts(strict, fakes, monkeypatch):
+    sent = _scripted(monkeypatch, _ans(reply=0.9))
+    r.router(_turn('yes please', DISPUTE_OFFER, 'BO-100009', history=AFTER_OFFER))
+    assert 'offered to raise a ticket' in sent[0]['reply_to_prompt']['instructions']
+
+
+@pytest.mark.parametrize('answers', [_ans(reply=0.9), _ans(reply=0.2, dispute=0.9)], ids=['accepts', 'insists'])
+def test_accepting_or_insisting_opens_the_ticket_with_the_saved_summary(answers, strict, fakes, monkeypatch):
+    _scripted(monkeypatch, answers)
+    out = r.router(_turn('yes please', DISPUTE_OFFER, 'BO-100009', history=AFTER_OFFER))
+    assert (out['intent'], out['order_id'], out['awaiting']) == ('escalation', 'BO-100009', None)
+    assert out['escalation'] == {'reason': 'complaint', 'summary': DISPUTE_OFFER['summary']}
+
+
+def test_declining_the_offer_routes_normally(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='policy', topic='returns', reply=0.1, dispute=0.1))
+    out = r.router(_turn('no thanks, what is the return window?', DISPUTE_OFFER, 'BO-100009', history=AFTER_OFFER))
+    assert (out['intent'], out['escalation'], out['awaiting']) == ('policy', None, None)
+
+
+def test_no_dispute_routes_normally(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='policy', topic='returns', dispute=0.1))
+    out = r.router(_turn('what is the return window for sealed items?', history=AFTER_REFUSAL))
+    assert out['intent'] == 'policy' and out['escalation'] is None
+
+
+def test_an_awaited_reply_wins_over_a_dispute(strict, fakes, monkeypatch):
+    history = [{'role': 'assistant', 'content': 'What is the new phone number?'}]
+    _scripted(monkeypatch, _ans(reply=0.9, dispute=0.9))
+    out = r.router(_turn('98200 11223', PHONE_VALUE, 'BO-100001', history=history))
+    assert (out['intent'], out['order_action'], out['escalation']) == ('order', 'modify_phone', None)
+
+
+def test_the_router_event_records_the_dispute_flag(strict, fakes, monkeypatch):
+    logged = []
+    monkeypatch.setattr(r, 'event', lambda tid, kind, detail: logged.append(detail))
+    _scripted(monkeypatch, _ans(dispute=0.9))
+    out = r.router(_turn('you sure?', history=AFTER_REFUSAL))
+    assert logged[-1]['disputes_answer'] is True
+    assert 'disputes_answer' not in out  # a per-turn signal, not saved in the graph state
 
 
 # Profile choices and the personal-fact gate, asked in the same Decisions call

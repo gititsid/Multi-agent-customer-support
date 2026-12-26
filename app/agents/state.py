@@ -23,7 +23,8 @@ class State(TypedDict, total=False):
     passages: list[dict]
     escalation: dict | None  # {'reason', 'summary'} when an agent hands the case to a human
     pending_action: dict | None  # {'action_type', 'order_id', 'amount', 'summary', 'payload'} awaiting approval
-    # {'action', 'need': 'order_id' | 'value', 'order_id'} when order_agent asked the customer for a detail.
+    # {'action', 'need': 'order_id' | 'value', 'order_id'} when order_agent asked the customer for a detail, or
+    # {'action': 'dispute', 'need': 'confirm', 'order_id', 'summary'} when escalation_agent offered a ticket.
     # Saved in the checkpoint; the router reads it on the next turn and then clears it.
     awaiting: dict | None
     # Set by the router for the background memory update: profile choices stated in this message

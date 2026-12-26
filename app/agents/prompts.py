@@ -22,7 +22,8 @@ return_reason (returns intent only): change_of_mind, damaged (leaking, broken, c
 opened: true if the customer says the product was opened or used, false if it is sealed or unused, null if they did not say.
 escalation_reason (escalation intent only): wants_human, safety (any skin or scalp reaction), complaint, refund_delay, lost_parcel, other.
 If the customer is adding details to an issue that was just escalated (for example a batch number or symptoms after a reaction), use escalation with the same escalation_reason.
-answers_last_question: true only if the input says what the assistant is waiting for (an order ID, address, pin code or phone number) and the latest customer message gives it, alone or in a short sentence; false if the customer asks about something else, changes the subject or declines.
+answers_last_question: true only if the input says what the assistant is waiting for (an order ID, address, pin code or phone number) and the latest customer message gives it, alone or in a short sentence; or, if the assistant is waiting for an answer to whether to raise a ticket, the customer accepts (yes, please, go ahead) or insists again that the answer is wrong. False if the customer asks about something else, changes the subject or declines.
+disputes_answer: true only if the latest customer message disagrees with the facts or the decision in the assistant's last reply (for example "no, it was delivered yesterday" or "are you sure?"); false for new questions, thanks, accepting the reply, or giving a detail the assistant asked for.
 
 Profile fields describe only what the LATEST message says about the customer themselves; otherwise null. Asking whether a product suits oily skin does not mean the customer has oily skin.
 skin_type: oily, dry, combination or normal.

@@ -119,6 +119,11 @@ function describe(kind, d) {
         title: 'Escalation agent', cls: 'escalation', text: (kind === 'escalation_created' ? 'Opened' : 'Updated') + ' ticket ' + d.ticket,
         facts: [['priority', d.priority], ['reason', words(d.reason)], ['order', d.order_id]]
       };
+    case 'escalation_offered':
+      return {
+        title: 'Escalation agent', cls: 'escalation', text: 'Customer disputed the answer: offered a ticket',
+        facts: [['reason', words(d.reason)], ['order', d.order_id]]
+      };
     case 'approval_decision':
       return {title: 'Human review', cls: d.decision === 'approved' ? 'ok' : 'warn', text: (REQUESTS[d.type] || words(d.type)) + ' for ' + d.order_id + ': ' + words(d.decision)};
     case 'guardrail_blocked':

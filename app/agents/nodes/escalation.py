@@ -1,7 +1,8 @@
 """Escalation agent: opens a ticket for BareONN's human team and tells the customer what happens next.
 
 Reached from the router (the customer asked for it) or from another agent that hit something it must
-not handle itself, which sets state['escalation'] = {'reason', 'summary'}.
+not handle itself, which sets state['escalation'] = {'reason', 'summary'}. When the customer disputes an
+answer, the router sets 'offer': True and this agent asks whether to raise a ticket before opening one.
 """
 import rius
 from app.db import create_escalation, event
@@ -33,6 +34,9 @@ REPLIES = {
                        'and is not guaranteed once the parcel is out for delivery.'),
 }
 DEFAULT_REPLY = "I've passed this conversation to our human support team (ticket {ticket}). A specialist will follow up."
+# The customer disagreed with the last answer: ask before opening a ticket (the router reads the reply next turn).
+OFFER_REPLY = ("I can only go by what our records show. If that doesn't look right, I can pass this to a specialist "
+               'to check. Would you like me to raise a ticket?')
 
 
 def reply(reason, ticket, created, order_id):
@@ -51,6 +55,10 @@ def escalation_agent(s):
     if reason not in ESCALATION_PRIORITY:
         reason = 'other'
     order_id = s.get('order_id') or None
+    if handoff.get('offer'):
+        event(s['thread_id'], 'escalation_offered', {'reason': reason, 'order_id': order_id})
+        return {'answer': OFFER_REPLY, 'awaiting': {'action': 'dispute', 'need': 'confirm', 'order_id': order_id,
+                                                    'summary': handoff.get('summary') or s['question']}}
     t = create_escalation(s['thread_id'], order_id, reason, ESCALATION_PRIORITY[reason],
                           handoff.get('summary') or s['question'])
     event(s['thread_id'], 'escalation_created' if t['created'] else 'escalation_updated',

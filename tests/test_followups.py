@@ -2,10 +2,11 @@
 import pytest
 
 from app.agents import router as router_module
+from app.agents.nodes.escalation import OFFER_REPLY
 from app.agents.nodes.orders import ASK_FOR, INVALID
 from app.agents.router import RouterDecision
 from app.config import settings
-from app.db import connect, get_order
+from app.db import connect, escalations, get_order
 from tests.test_router_decision import _ans
 
 
@@ -100,3 +101,84 @@ def test_llm_router_topic_switch_clears_what_is_awaited(ask, fakes):
     state = ask('actually, what is the return window?')
     assert state.values['intent'] == 'policy' and state.values['awaiting'] is None
     assert not state.interrupts
+
+
+# Disputes: disagreeing with a refusal opens a complaint ticket instead of repeating it
+
+WRONG_ITEM = 'I got the wrong item in BO-100009'
+DISPUTE = 'No it was delivered yesterday only'
+
+
+def _assert_offer(state):
+    assert state.values['answer'] == OFFER_REPLY and not escalations()
+    assert state.values['awaiting']['action'] == 'dispute' and state.values['awaiting']['order_id'] == 'BO-100009'
+
+
+def _assert_complaint_ticket(state):
+    [ticket] = escalations()
+    assert (ticket['reason'], ticket['priority'], ticket['order_id']) == ('complaint', 'P2', 'BO-100009')
+    assert 'Wrong-item claims must be reported' in ticket['summary'] and DISPUTE in ticket['summary']
+    assert ticket['ticket'] in state.values['answer'] and state.values['awaiting'] is None
+
+
+def test_a_dispute_is_offered_a_ticket_and_yes_opens_it_without_the_llm(ask, fakes, decisions):
+    sent = decisions(_ans(intent='returns', return_reason='wrong_item'), _ans(intent='returns', dispute=0.9),
+                     _ans(reply=0.9))
+    assert 'can no longer be claimed' in ask(WRONG_ITEM).values['answer']
+    _assert_offer(ask(DISPUTE))
+    _assert_complaint_ticket(ask('yes please'))
+    assert 'disputes_answer' not in sent[0] and 'disputes_answer' in sent[1]
+    assert [e['disputes_answer'] for e in router_events()] == [False, True, False]
+    assert not fakes.llm.calls
+
+
+def test_llm_router_dispute_is_offered_a_ticket_and_yes_opens_it(ask, fakes):
+    fakes.llm.structured(RouterDecision,
+                         RouterDecision(intent='returns', order_id='BO-100009', return_reason='wrong_item'),
+                         RouterDecision(intent='returns', return_reason='wrong_item', disputes_answer=True),
+                         RouterDecision(intent='general', answers_last_question=True))
+    ask(WRONG_ITEM)
+    _assert_offer(ask(DISPUTE))
+    _assert_complaint_ticket(ask('yes'))
+    third = fakes.llm.calls_for(RouterDecision)[2].user
+    assert 'The assistant is waiting for: an answer to whether to raise a ticket' in third
+
+
+def test_insisting_again_after_the_offer_opens_the_ticket(ask, fakes):
+    fakes.llm.structured(RouterDecision,
+                         RouterDecision(intent='returns', order_id='BO-100009', return_reason='wrong_item'),
+                         RouterDecision(intent='returns', return_reason='wrong_item', disputes_answer=True),
+                         RouterDecision(intent='returns', return_reason='wrong_item', disputes_answer=True))
+    ask(WRONG_ITEM)
+    ask(DISPUTE)
+    _assert_complaint_ticket(ask("I'm telling you it came yesterday"))
+
+
+def test_declining_the_offer_answers_normally_with_no_ticket(ask, fakes):
+    fakes.llm.structured(RouterDecision,
+                         RouterDecision(intent='returns', order_id='BO-100009', return_reason='wrong_item'),
+                         RouterDecision(intent='returns', return_reason='wrong_item', disputes_answer=True),
+                         RouterDecision(intent='order', order_id='BO-100004', order_action='status'))
+    ask(WRONG_ITEM)
+    ask(DISPUTE)
+    state = ask('no thanks, where is BO-100004?')
+    assert state.values['answer'].startswith('Order BO-100004 status: In Transit')
+    assert state.values['awaiting'] is None and not escalations()
+
+
+def test_a_normal_follow_up_after_a_refusal_routes_normally(ask, fakes):
+    fakes.llm.structured(RouterDecision,
+                         RouterDecision(intent='returns', order_id='BO-100009', return_reason='wrong_item'),
+                         RouterDecision(intent='order', order_id='BO-100004', order_action='status'))
+    ask(WRONG_ITEM)
+    state = ask('ok, where is BO-100004?')
+    assert state.values['answer'].startswith('Order BO-100004 status: In Transit')
+    assert not escalations()
+
+
+def test_llm_dispute_flag_on_the_first_message_is_ignored(ask, fakes):
+    fakes.llm.structured(RouterDecision, RouterDecision(intent='order', order_id='BO-100004', order_action='status',
+                                                        disputes_answer=True))
+    state = ask('where is BO-100004?')
+    assert state.values['answer'].startswith('Order BO-100004 status: In Transit')
+    assert not escalations()

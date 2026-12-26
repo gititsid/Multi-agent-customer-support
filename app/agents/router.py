@@ -36,6 +36,8 @@ class RouterDecision(BaseModel):
     escalation_reason: Literal['wants_human', 'safety', 'complaint', 'refund_delay', 'lost_parcel', 'other'] | None = None
     answers_last_question: bool = Field(False, description='True only if the latest message gives the detail the '
                                                            'assistant is waiting for')
+    disputes_answer: bool = Field(False, description="True only if the latest message disagrees with the facts or "
+                                                     "decision in the assistant's last reply")
     # Profile facts the customer states about themselves in the LATEST message (saved to memory after the reply).
     skin_type: Literal['oily', 'dry', 'combination', 'normal'] | None = Field(
         None, description='Only if the latest message says what their own skin type is')
@@ -60,6 +62,16 @@ def find_order_ids(text):
 def _recent_history(s):
     """The last few messages before this one. The current question is saved only after the turn ends."""
     return list(s.get('history') or [])[-HISTORY_TURNS:]
+
+
+def _last_reply(prior):
+    """The assistant's most recent message in prior, or None at the start of a conversation."""
+    return next((m['content'] for m in reversed(prior) if m['role'] == 'assistant'), None)
+
+
+def _clip(text, limit=300):
+    text = ' '.join((text or '').split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
 def _router_input(prior, question):
@@ -150,20 +162,51 @@ AWAITED_VALUES = {'phone': 'the new phone number', 'pincode': 'the new 6-digit p
                   'address': 'the corrected delivery address'}
 
 
+def _is_dispute_offer(awaiting):
+    """escalation_agent offered to raise a ticket about a disputed answer and is waiting for yes or no."""
+    return bool(awaiting) and awaiting.get('action') == 'dispute'
+
+
 def awaited_label(awaiting):
     """What order_agent asked the customer for, in words, e.g. 'the new phone number for order BO-100001'."""
+    if _is_dispute_offer(awaiting):
+        about = f" about order {awaiting['order_id']}" if awaiting.get('order_id') else ''
+        return f'an answer to whether to raise a ticket for a specialist to check the disputed reply{about}'
     if awaiting['need'] == 'order_id':
         return 'the order ID (it looks like BO-100004)'
     what = AWAITED_VALUES.get(awaiting['action'].removeprefix('modify_'), 'the requested detail')
     return f"{what} for order {awaiting['order_id']}"
 
 
-def _questions(awaiting):
-    """The routing questions, plus a yes/no question about the pending request when order_agent asked for something."""
+def _dispute_question(last_reply):
+    return {
+        'type': 'noul',
+        'instructions': f"The assistant's last reply was: \"{_clip(last_reply)}\". Does the customer's LATEST message "
+                        'disagree with the facts or the decision in that reply?',
+        'criteria': {'true_description': 'The latest message says the reply is wrong, doubts it or pushes back on it, '
+                                         "for example \"no, it was delivered yesterday\" or \"are you sure?\".",
+                     'false_description': 'The latest message asks something new, thanks the assistant, accepts the '
+                                          'reply, or gives a detail the assistant asked for.'}}
+
+
+def _questions(awaiting, last_reply=None):
+    """The routing questions, plus yes/no questions about the pending request when order_agent asked for something,
+    and about disagreeing with the assistant's last reply when there is one."""
+    questions = dict(QUESTIONS)
+    if last_reply:
+        questions['disputes_answer'] = _dispute_question(last_reply)
     if not awaiting:
-        return QUESTIONS
+        return questions
+    if _is_dispute_offer(awaiting):
+        return {**questions, 'reply_to_prompt': {
+            'type': 'noul',
+            'instructions': "The assistant's last message offered to raise a ticket so a specialist can check an answer "
+                            "the customer disagreed with. Does the customer's LATEST message accept that offer?",
+            'criteria': {'true_description': 'The latest message accepts (yes, please, ok, go ahead) or insists again '
+                                             'that the answer is wrong.',
+                         'false_description': 'The latest message declines, or asks about something else.'}}}
     label = awaited_label(awaiting)
-    return {**QUESTIONS, 'reply_to_prompt': {
+    return {**questions, 'reply_to_prompt': {
         'type': 'noul',
         'instructions': f"The assistant's last message asked the customer for {label}. "
                         "Does the customer's LATEST message give that detail, or a corrected version of it?",
@@ -175,9 +218,12 @@ def _questions(awaiting):
 def _decision_from_api(prior, question, strict=False, awaiting=None):
     """Classify with the Decisions API. Returns None when the LLM router should decide instead.
     strict (decision_only) accepts the top choice whatever its confidence and never defers to the LLM."""
-    a = decide(_router_input(prior, question), _questions(awaiting))
+    last_reply = _last_reply(prior)
+    a = decide(_router_input(prior, question), _questions(awaiting, last_reply))
     if awaiting and getattr(a.get('reply_to_prompt'), 'noul', 0.0) >= 0.5:
         return RouterDecision(intent='order', answers_last_question=True)  # _apply_awaiting fills in the rest
+    if last_reply and getattr(a.get('disputes_answer'), 'noul', 0.0) >= 0.5:
+        return RouterDecision(intent='escalation', escalation_reason='complaint', disputes_answer=True)
     if not strict and a['intent'].confidence < settings.decision_min_confidence:
         return None
     intent = a['intent'].choice
@@ -240,6 +286,9 @@ def _apply_awaiting(decision, awaiting, question):
     The new value always comes from the message itself; order_agent validates it."""
     if not (awaiting and decision.answers_last_question):
         return decision.model_copy(update={'answers_last_question': False})
+    if _is_dispute_offer(awaiting):  # accepted: _apply_dispute opens the ticket
+        return RouterDecision(intent='escalation', escalation_reason='complaint', order_id=decision.order_id,
+                              answers_last_question=True)
     action, need = awaiting['action'], awaiting['need']
     change = action.removeprefix('modify_') if action.startswith('modify_') else None
     # A phone number or pin code can come with the order ID; an address only when it was asked for.
@@ -250,6 +299,24 @@ def _apply_awaiting(decision, awaiting, question):
                           new_value=new_value, answers_last_question=True)
 
 
+def _apply_dispute(decision, last_reply, question, awaiting):
+    """A customer who disagrees with the assistant's last reply is offered a ticket instead of getting the same rule
+    again. Accepting the offer, or disputing again while it is pending, opens a complaint ticket with the summary
+    saved with the offer. The flag is ignored when there is no earlier reply. Returns (decision, escalation handoff)."""
+    pending = _is_dispute_offer(awaiting)
+    accepted = pending and (decision.answers_last_question or decision.disputes_answer)
+    disputed = decision.disputes_answer and bool(last_reply)
+    if not (accepted or disputed):
+        return decision.model_copy(update={'disputes_answer': False}), None
+    decision = decision.model_copy(update={'intent': 'escalation', 'escalation_reason': 'complaint',
+                                           'order_action': None, 'new_value': None, 'return_reason': None,
+                                           'opened': None, 'disputes_answer': disputed})
+    if accepted:
+        return decision, {'reason': 'complaint', 'summary': awaiting.get('summary') or _clip(question)}
+    summary = f"Customer disputes: '{_clip(last_reply)}'. Customer said: '{_clip(question)}'"
+    return decision, {'reason': 'complaint', 'summary': summary, 'offer': True}
+
+
 @rius.observe
 def router(s):
     q, tid, awaiting = s['question'], s['thread_id'], s.get('awaiting')
@@ -258,21 +325,24 @@ def router(s):
     decision, used = _classify(tid, prior, q, awaiting)
     classify_ms = round((time.perf_counter() - started) * 1000)
     decision = _apply_awaiting(decision, awaiting, q)
+    decision, escalation = _apply_dispute(decision, _last_reply(prior), q, awaiting)
     previous = awaiting.get('order_id') if decision.answers_last_question else None
     order_id = _pick_order_id(decision.order_id, q, prior, previous or s.get('order_id'))
     profile_update = {k: getattr(decision, k) for k in PROFILE_KEYS if getattr(decision, k)}
-    fields = decision.model_dump(exclude={'order_id', 'new_value', 'answers_last_question', 'personal_fact', *PROFILE_KEYS})
+    fields = decision.model_dump(exclude={'order_id', 'new_value', 'answers_last_question', 'disputes_answer',
+                                          'personal_fact', *PROFILE_KEYS})
     # The event names the profile fields but never their values.
     event(tid, 'router', {**fields, 'order_id': order_id, 'has_new_value': bool(decision.new_value),
                           'awaiting_need': awaiting['need'] if awaiting else None,
                           'answers_last_question': decision.answers_last_question,
+                          'disputes_answer': decision.disputes_answer,
                           'profile_fields': sorted(profile_update), 'personal_fact': decision.personal_fact,
                           'classifier': used, 'classify_ms': classify_ms})
     return {**fields, 'new_value': decision.new_value, 'order_id': order_id,
             'profile_update': profile_update, 'personal_fact': decision.personal_fact,
             # Reset per-turn results so nothing leaks from the previous turn's checkpoint.
-            'order': None, 'passages': [], 'escalation': None, 'pending_action': None, 'decision': '', 'answer': '',
-            'awaiting': None}
+            'order': None, 'passages': [], 'escalation': escalation, 'pending_action': None, 'decision': '',
+            'answer': '', 'awaiting': None}
 
 
 def route(s):
