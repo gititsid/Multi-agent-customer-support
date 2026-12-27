@@ -98,9 +98,11 @@ function describe(kind, d) {
       return {
         title: 'Knowledge agent', cls: 'agent',
         text: n ? 'Answered from ' + plural(n, 'passage', 'passages') : d.intent === 'general' && d.topic === 'none' ? 'Answered without retrieval' : 'No matching passages found',
-        facts: [['topic', d.topic]], note: n ? d.sections.join(' · ') : ''
+        facts: [['topic', d.topic], ['query', d.query_rewritten ? 'rewritten' : null]], note: n ? d.sections.join(' · ') : ''
       };
     }
+    case 'query_rewrite_fallback':
+      return {title: 'Query rewrite fallback', cls: 'warn', text: 'Searched with the message as written. ' + d.error_type + ': ' + d.message};
     case 'order_agent':
       return {
         title: 'Order agent', cls: 'agent',

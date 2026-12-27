@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     gemini_chat_model: str = 'gemini-3.5-flash-lite'  # used when llm_provider is 'gemini'
     gemini_embed_model: str = 'gemini-embedding-001'
     memory_model: str = 'gemini-3.5-flash-lite'  # background memory updates, always on Gemini
+    rewrite_model: str = 'gemini-3.5-flash-lite'  # rewrites follow-ups into standalone search queries, always on Gemini
     # 'llm' (structured chat call), 'decision' (Gemini Decisions API, LLM fallback) or 'decision_only' (no LLM)
     router_provider: str = 'llm'
     decision_model: str = 'gemini-decision-2'

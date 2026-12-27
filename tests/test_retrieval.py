@@ -3,6 +3,9 @@ import pytest
 from app.services.vectorstore import search_knowledge
 from tests.fakes import add_kb_chunk
 
+PRICE_TABLE = ('|Category|Product|Size|Price|\n|---|---|---|---|\n|Face|BareONN Gentle Face Wash|100 ml|₹249|\n'
+               '|Body|BareONN Refreshing Body Wash|250 ml|₹299|')
+
 
 @pytest.fixture
 def kb(fakes):
@@ -12,21 +15,25 @@ def kb(fakes):
     return fakes
 
 
-def test_topic_becomes_a_metadata_filter(kb):
-    passages = search_knowledge('how many days to return', topic='returns')
-    assert [p['title'] for p in passages] == ['BareONN Returns, Refunds & Hygiene Policy']
-    assert kb.index.calls[-1] == ('query', 'kb-v1', {'topic': {'$eq': 'returns'}})
+def test_search_is_one_unfiltered_query_with_one_embedding(kb):
+    passages = search_knowledge('how many days to return')
+    assert [c for c in kb.index.calls if c[0] == 'query'] == [('query', 'kb-v1', None)]
+    assert len(kb.gemini.calls) == 1 and kb.gemini.calls[0]['task_type'] == 'RETRIEVAL_QUERY'
+    assert kb.gemini.calls[0]['texts'] == ['how many days to return']
+    assert passages[0]['title'] == 'BareONN Returns, Refunds & Hygiene Policy'
     assert passages[0]['section'] == '2. Standard Returns' and 'within 7 calendar days' in passages[0]['text']
 
 
-def test_no_topic_searches_everything(kb):
-    passages = search_knowledge('shipping fee', topic='none')
-    assert kb.index.calls[-1] == ('query', 'kb-v1', None)
+def test_search_covers_every_topic(kb):
+    passages = search_knowledge('shipping fee')
     assert len(passages) == 2 and passages[0]['title'].startswith('BareONN Shipping')
 
 
-def test_empty_filtered_search_retries_without_filter_and_one_embedding(kb):
-    passages = search_knowledge('shipping fee', topic='payment')
-    assert [c[2] for c in kb.index.calls if c[0] == 'query'] == [{'topic': {'$eq': 'payment'}}, None]
-    assert len(passages) == 2
-    assert len(kb.gemini.calls) == 1 and kb.gemini.calls[0]['task_type'] == 'RETRIEVAL_QUERY'
+def test_a_price_question_finds_the_company_profile_table(kb):
+    # A product question used to be filtered to topic 'product', so the price table never came back.
+    add_kb_chunk(kb.index, 'product#0000', 'Refreshing Body Wash: massage onto wet skin, then rinse.', 'product',
+                 title='BareONN Product Usage, Ingredients & Skin Sensitivity Policy', section='2. Product Reference Guide')
+    add_kb_chunk(kb.index, 'company#0003', PRICE_TABLE, 'company', title='BareONN Company Profile',
+                 section='4. Product Range')
+    passages = search_knowledge('price of the BareONN Refreshing Body Wash')
+    assert passages[0]['title'] == 'BareONN Company Profile' and '₹299' in passages[0]['text']

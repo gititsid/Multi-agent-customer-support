@@ -35,16 +35,13 @@ def index():
     return ensure_index()
 
 
-def search_knowledge(question, topic=None, k=5):
-    """Top-k passages from the PDF knowledge base as {text, title, section, score}.
+def search_knowledge(query, k=5):
+    """Top-k passages from the whole PDF knowledge base as {text, title, section, score}.
 
-    A topic other than 'none' becomes a metadata filter; if nothing matches it, the search is
-    repeated across all topics with the same query vector.
+    One unfiltered query. The router's topic is not used as a filter, because a fact can sit in another
+    topic's document: product prices, for example, are in the Company Profile (topic 'company').
     """
-    vector = embeddings.embedding(question)
-    flt = {'topic': {'$eq': topic}} if topic and topic != 'none' else None
-    result = index().query(vector=vector, top_k=k, include_metadata=True, namespace=settings.kb_namespace, filter=flt)
-    if flt and not result.matches:
-        result = index().query(vector=vector, top_k=k, include_metadata=True, namespace=settings.kb_namespace, filter=None)
+    result = index().query(vector=embeddings.embedding(query), top_k=k, include_metadata=True,
+                           namespace=settings.kb_namespace)
     return [{'text': m.metadata['text'], 'title': m.metadata.get('title', ''), 'section': m.metadata.get('section', ''),
              'score': m.score} for m in result.matches if m.metadata and m.metadata.get('text')]

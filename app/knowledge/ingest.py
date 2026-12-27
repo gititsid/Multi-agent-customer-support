@@ -23,7 +23,7 @@ MIN_CHARS = 400       # never emit a chunk smaller than this just to respect MAX
 OVERLAP_CHARS = 200   # prose carried into the next chunk of the same section
 UPSERT_BATCH = 100
 
-# File-name phrase -> topic. The router filters retrieval by topic.
+# File-name phrase -> topic, stored as chunk metadata. Retrieval searches every topic; it does not filter on this.
 TOPICS = (
     ('product usage', 'product'),
     ('bundles', 'payment'),

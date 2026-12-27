@@ -31,8 +31,8 @@ flowchart TD
 | Step | What it does |
 |---|---|
 | `load_memory` | Loads this thread's memory row (profile, notes, summary) and its last 10 messages from Postgres in one query. |
-| `router` | One classification call picks the intent, topic, action and return reason (see [Router providers](#router-providers)). The same call reads profile facts for [memory](#memory). An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
-| `knowledge_agent` | Searches the PDF knowledge base (filtered by topic) and answers with citations, using the customer's profile and summary. Product and policy answers also see the last 6 messages, general replies the last 10. Product answers follow the no-medical-advice rules. |
+| `router` | One classification call picks the intent, topic, action and return reason (see [Router providers](#router-providers)). The same call reads profile facts for [memory](#memory) and, when there are earlier messages, whether the message is a follow-up such as "how much is it?" (`needs_rewrite`). An order ID is only accepted if someone actually wrote it, and it carries over to later turns. |
+| `knowledge_agent` | Searches the whole PDF knowledge base in one query (the topic is not a filter, since a product's price sits in the Company Profile) and answers with citations, using the customer's profile and summary. A follow-up is first rewritten into a standalone search query by `REWRITE_MODEL`, using the last 6 messages; the answer prompt still gets the original message. Product and policy answers also see the last 6 messages, general replies the last 10. Product answers follow the no-medical-advice rules. |
 | `order_agent` | Order status, cancellation and delivery-detail changes, decided by the POL-CAN-03 rules. |
 | `returns_agent` | Returns and refunds, decided by the POL-RET-02 rules (7-day sealed returns, 48-hour damage claims, the First-Order Guarantee, Final Sale items and so on). |
 | `approval` | Pauses the graph with `interrupt` until a reviewer approves or rejects. The policy is checked again before the order changes. |
@@ -120,7 +120,8 @@ uv sync
 `.env` needs at least `DATABASE_URL`, `GROQ_API_KEY` (or `LLM_PROVIDER=bedrock` with AWS credentials),
 `GEMINI_API_KEY` and `PINECONE_API_KEY`. Optional settings are in `app/config.py`, including
 `PINECONE_INDEX`, `KB_NAMESPACE` (default `kb-v1`), `MEMORY_MODEL` (default `gemini-3.5-flash-lite`),
-`MEMORY_MIN_CONFIDENCE` (default 0.7) and `ENABLE_NEMO`.
+`REWRITE_MODEL` (default `gemini-3.5-flash-lite`, always Gemini), `MEMORY_MIN_CONFIDENCE` (default 0.7) and
+`ENABLE_NEMO`.
 
 ## Load the knowledge base
 
@@ -198,7 +199,7 @@ that check for about one second per message.
 
 ## Tests
 
-The tests fake the chat and memory LLMs, Gemini and Pinecone, and use a real Postgres that they empty between tests.
+The tests fake the chat, memory and rewrite LLMs, Gemini and Pinecone, and use a real Postgres that they empty between tests.
 Point `TEST_DATABASE_URL` at a disposable database; tests that need it are skipped when it is unset, and
 the suite refuses to run if it matches `DATABASE_URL`.
 

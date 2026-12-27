@@ -31,6 +31,7 @@ CASES = [
     ('What is the return window?', 'policy', {}),
     ('Do you offer cash on delivery?', 'policy', {}),
     ('Is the face wash okay for oily skin?', 'product', {'skin_type': None, 'personal_fact': False}),
+    ('How much does the Refreshing Body Wash cost?', 'product', {}),
     ('Where is BO-100004?', 'order', {'order_action': 'status', 'personal_fact': False}),
     ('Please cancel BO-100001', 'order', {'order_action': 'cancel'}),
     ('I want to return BO-100007, it is still sealed, I changed my mind', 'returns',

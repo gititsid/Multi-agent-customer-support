@@ -71,6 +71,15 @@ def memory_llm(monkeypatch):
 
 
 @pytest.fixture
+def rewrite_llm(monkeypatch):
+    """The separate model that rewrites follow-ups into standalone search queries (llm.rewrite_model)."""
+    from app.services import llm as llm_module
+    fake = FakeChatModel()
+    monkeypatch.setattr(llm_module, 'rewrite_model', lambda: fake)
+    return fake
+
+
+@pytest.fixture
 def gemini(monkeypatch):
     from app.services import embeddings
     fake = FakeGeminiClient()
@@ -87,8 +96,8 @@ def pinecone(monkeypatch):
 
 
 @pytest.fixture
-def fakes(llm, memory_llm, gemini, pinecone):
-    return SimpleNamespace(llm=llm, memory_llm=memory_llm, gemini=gemini, index=pinecone)
+def fakes(llm, memory_llm, rewrite_llm, gemini, pinecone):
+    return SimpleNamespace(llm=llm, memory_llm=memory_llm, rewrite_llm=rewrite_llm, gemini=gemini, index=pinecone)
 
 
 @pytest.fixture

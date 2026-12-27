@@ -31,8 +31,18 @@ def memory_model():
         raise ValueError("Set GEMINI_API_KEY in .env")
     return ChatGoogleGenerativeAI(model=settings.memory_model, api_key=settings.gemini_api_key)
 
-def respond(system, question):
-    output = chat_model().invoke([SystemMessage(content=system), HumanMessage(content=question)]).content
+@lru_cache(maxsize=1)
+def rewrite_model():
+    """The model that rewrites follow-up questions into standalone search queries (Gemini REWRITE_MODEL),
+    whatever LLM_PROVIDER is."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    if not settings.gemini_api_key:
+        raise ValueError("Set GEMINI_API_KEY in .env")
+    return ChatGoogleGenerativeAI(model=settings.rewrite_model, api_key=settings.gemini_api_key)
+
+def respond(system, question, model=None):
+    """Ask `model` (default: the chat model) for a plain-text reply."""
+    output = (model or chat_model()).invoke([SystemMessage(content=system), HumanMessage(content=question)]).content
     if isinstance(output, str):
         return output
     if isinstance(output, list):

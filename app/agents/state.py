@@ -15,6 +15,9 @@ class State(TypedDict, total=False):
     return_reason: str | None
     opened: bool | None
     escalation_reason: str | None
+    # The message only makes sense with earlier turns ("how much is it?"), so knowledge_agent rewrites it into a
+    # standalone search query before embedding. Always False on a thread's first message.
+    needs_rewrite: bool
     # Context and results for the current turn
     profile: dict  # this thread's memory (app.services.memory.normalise), loaded first
     summary_due: bool  # enough old messages are waiting for the background task to update the summary

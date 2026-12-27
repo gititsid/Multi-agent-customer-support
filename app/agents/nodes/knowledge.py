@@ -1,14 +1,19 @@
-"""Knowledge agent: answers product, policy and general questions from the PDF knowledge base."""
+"""Knowledge agent: answers product, policy and general questions from the PDF knowledge base.
+
+When the router flags a follow-up (needs_rewrite), the rewrite model turns it into a standalone search query
+before it is embedded. The answer prompt still gets the customer's own message and the recent conversation."""
 import rius
 from app.agents import prompts
 from app.config import settings
 from app.db import event
+from app.services import llm
 from app.services.llm import respond
 from app.services.memory import HISTORY_LIMIT, profile_text
 from app.services.vectorstore import search_knowledge
 
 PROMPTS = {'policy': prompts.POLICY, 'product': prompts.PRODUCT, 'general': prompts.GENERAL}
 ANSWER_CONTEXT_MESSAGES = 6  # recent messages shown to product and policy answers
+REWRITE_CONTEXT_MESSAGES = 6  # recent messages the query rewrite sees: the window the router judged the follow-up on
 NOT_FOUND = ('I could not find a relevant BareONN policy in the knowledge base. '
              'You can ask me to connect you with a human specialist.')
 
@@ -26,6 +31,28 @@ def format_sources(passages, limit=3):
     return 'Sources: ' + '; '.join(f"{title} ({'; '.join('§' + s for s in sections)})" for title, sections in grouped.items())
 
 
+def search_query(s):
+    """The text to embed: a standalone rewrite when the router flagged a follow-up, otherwise the message itself.
+    If the rewrite fails or comes back empty, the message is used and query_rewrite_fallback is logged."""
+    q, tid = s['question'], s['thread_id']
+    prior = list(s.get('history') or [])[-REWRITE_CONTEXT_MESSAGES:]
+    if not (s.get('needs_rewrite') and prior):
+        return q
+    text = f'Earlier conversation (oldest first):\n{prompts.transcript(prior)}\n\nLatest customer message:\n{q}'
+    try:
+        # Looked up through the module so tests can replace the rewrite model.
+        query = respond(prompts.REWRITE, text, model=llm.rewrite_model())
+    except Exception as e:
+        event(tid, 'query_rewrite_fallback', {'error_type': type(e).__name__, 'message': str(e)[:200]})
+        return q
+    query = ' '.join(query.split()).strip('"\'“”')
+    if not query:
+        event(tid, 'query_rewrite_fallback', {'error_type': 'empty_rewrite',
+                                              'message': 'The rewrite model returned no text'})
+        return q
+    return query
+
+
 @rius.observe
 def knowledge_agent(s):
     q, tid = s['question'], s['thread_id']
@@ -34,9 +61,15 @@ def knowledge_agent(s):
     if intent == 'product' and topic == 'none':
         topic = 'product'
     # Small talk and memory questions don't need retrieval; policy and product questions always do.
-    passages = search_knowledge(q, topic) if intent != 'general' or topic != 'none' else []
-    event(tid, 'knowledge_agent', {'intent': intent, 'topic': topic, 'source': f'pinecone:{settings.kb_namespace}',
-                                   'sections': [p['section'] for p in passages]})
+    searching = intent != 'general' or topic != 'none'
+    query = search_query(s) if searching else q
+    passages = search_knowledge(query) if searching else []
+    detail = {'intent': intent, 'topic': topic, 'source': f'pinecone:{settings.kb_namespace}',
+              'sections': [p['section'] for p in passages],
+              'needs_rewrite': bool(s.get('needs_rewrite')), 'query_rewritten': query != q}
+    if searching and settings.rius_capture_content:
+        detail['search_query'] = query  # customer text, so only with content capture on
+    event(tid, 'knowledge_agent', detail)
     if intent != 'general' and not passages:
         return {'passages': [], 'answer': NOT_FOUND}
 

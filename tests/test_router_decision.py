@@ -12,9 +12,10 @@ def _noul(p):
     return SimpleNamespace(noul=p, confidence=max(p, 1 - p))
 
 
-def _ans(reply=None, personal_fact=0.0, dispute=None, **choices):
+def _ans(reply=None, personal_fact=0.0, dispute=None, rewrite=None, **choices):
     """Fake Decisions answers. reply is P(true) for the yes/no reply_to_prompt question, when it was asked;
-    personal_fact is P(true) for the personal-fact gate; dispute is P(true) for disputes_answer, when it was asked."""
+    personal_fact is P(true) for the personal-fact gate; dispute is P(true) for disputes_answer, and rewrite is
+    P(true) for needs_rewrite, when they were asked."""
     base = {'intent': 'general', 'topic': 'none', 'order_action': 'status', 'return_reason': 'unknown',
             'opened': 'not_stated', 'escalation_reason': 'other', 'skin_type': 'not_stated', 'hair_type': 'not_stated',
             'sensitivity': 'not_stated', 'contact_preference': 'not_stated'}
@@ -26,6 +27,8 @@ def _ans(reply=None, personal_fact=0.0, dispute=None, **choices):
         answers['reply_to_prompt'] = _noul(reply)
     if dispute is not None:
         answers['disputes_answer'] = _noul(dispute)
+    if rewrite is not None:
+        answers['needs_rewrite'] = _noul(rewrite)
     return answers
 
 
@@ -263,6 +266,41 @@ def test_the_router_event_records_the_dispute_flag(strict, fakes, monkeypatch):
     out = r.router(_turn('you sure?', history=AFTER_REFUSAL))
     assert logged[-1]['disputes_answer'] is True
     assert 'disputes_answer' not in out  # a per-turn signal, not saved in the graph state
+
+
+# Follow-ups that need earlier messages to make sense, so knowledge_agent rewrites them before searching
+
+AFTER_PRODUCTS = [{'role': 'user', 'content': 'What products do you sell?'},
+                  {'role': 'assistant', 'content': 'We sell six grooming essentials, including the Refreshing Body Wash.'}]
+
+
+def test_rewrite_question_is_sent_only_when_there_are_earlier_messages(strict, fakes, monkeypatch):
+    sent = _scripted(monkeypatch, _ans(intent='product'))
+    r.router(_turn('what products do you sell?'))
+    r.router(_turn('how much is it?', history=AFTER_PRODUCTS))
+    assert 'needs_rewrite' not in sent[0]
+    assert sent[1]['needs_rewrite'] is r.REWRITE_QUESTION and r.REWRITE_QUESTION['type'] == 'noul'
+
+
+@pytest.mark.parametrize('p,expected', [(0.9, True), (r.REWRITE_THRESHOLD, True), (r.REWRITE_THRESHOLD - 0.01, False)])
+def test_needs_rewrite_follows_the_threshold(p, expected, strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product', rewrite=p))
+    assert r.router(_turn('how much is it?', history=AFTER_PRODUCTS))['needs_rewrite'] is expected
+
+
+def test_a_missing_rewrite_answer_means_no_rewrite(strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(intent='product'))
+    assert r.router(_turn('how much is it?', history=AFTER_PRODUCTS))['needs_rewrite'] is False
+
+
+@pytest.mark.parametrize('history,expected', [([], False), (AFTER_PRODUCTS, True)], ids=['first message', 'follow-up'])
+def test_the_llm_router_flag_is_kept_only_with_earlier_messages(history, expected, fakes, monkeypatch):
+    monkeypatch.setattr(settings, 'router_provider', 'llm')
+    logged = []
+    monkeypatch.setattr(r, 'event', lambda tid, kind, detail: logged.append(detail))
+    fakes.llm.structured(RouterDecision, RouterDecision(intent='product', needs_rewrite=True))
+    out = r.router(_turn('how much is it?', history=history))
+    assert out['needs_rewrite'] is expected and logged[-1]['needs_rewrite'] is expected
 
 
 # Profile choices and the personal-fact gate, asked in the same Decisions call

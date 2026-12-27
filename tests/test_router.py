@@ -59,7 +59,7 @@ def test_router_sees_history_but_not_the_question_twice(ask, fakes):
     assert router_input.count('what is my name?') == 1
 
 
-def test_product_questions_use_the_product_prompt_and_topic(ask, fakes):
+def test_product_questions_use_the_product_prompt_and_search_every_topic(ask, fakes):
     add_kb_chunk(fakes.index, 'product#0000', 'Gentle Face Wash suits normal, oily and combination skin.', 'product',
                  title='BareONN Product Usage, Ingredients & Skin Sensitivity Policy', section='2. Product Reference Guide')
     fakes.llm.structured(RouterDecision, RouterDecision(intent='product', topic='none'))
@@ -67,7 +67,7 @@ def test_product_questions_use_the_product_prompt_and_topic(ask, fakes):
 
     state = ask('Is the face wash okay for oily skin?')
 
-    assert ('query', 'kb-v1', {'topic': {'$eq': 'product'}}) in fakes.index.calls
+    assert ('query', 'kb-v1', None) in fakes.index.calls
     assert 'not a doctor' in fakes.llm.calls[-1].system
     assert state.values['answer'] == ('Yes, it suits oily skin.\n\nSources: BareONN Product Usage, Ingredients & '
                                       'Skin Sensitivity Policy (§2. Product Reference Guide)')
