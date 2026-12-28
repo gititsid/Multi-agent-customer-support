@@ -14,6 +14,7 @@ from app.services.vectorstore import search_knowledge
 PROMPTS = {'policy': prompts.POLICY, 'product': prompts.PRODUCT, 'general': prompts.GENERAL}
 ANSWER_CONTEXT_MESSAGES = 6  # recent messages shown to product and policy answers
 REWRITE_CONTEXT_MESSAGES = 6  # recent messages the query rewrite sees: the window the router judged the follow-up on
+CITED_PASSAGES = 3  # top passages listed under Sources in the reply; the trace event logs this as `cited`
 NOT_FOUND = ('I could not find a relevant BareONN policy in the knowledge base. '
              'You can ask me to connect you with a human specialist.')
 
@@ -22,13 +23,14 @@ def format_passages(passages):
     return '\n\n'.join(f'[{n}] {p["text"]}' for n, p in enumerate(passages, 1))
 
 
-def format_sources(passages, limit=3):
-    """'Sources: Title (§a; §b); Other title (§c)' for the top passages, grouped by document."""
+def format_sources(passages, limit=CITED_PASSAGES):
+    """'Sources:' and the top passages grouped by document: each title on its own line, its sections indented
+    below ('Sources:\\nTitle\\n  §a\\n  §b\\nOther title\\n  §c'). app.js styles this block in the chat."""
     grouped = {}
     for p in passages[:limit]:
         sections = grouped.setdefault(p['title'], [])
         if p['section'] not in sections: sections.append(p['section'])
-    return 'Sources: ' + '; '.join(f"{title} ({'; '.join('§' + s for s in sections)})" for title, sections in grouped.items())
+    return 'Sources:' + ''.join(f'\n{title}' + ''.join(f'\n  §{s}' for s in sections) for title, sections in grouped.items())
 
 
 def search_query(s):
@@ -64,8 +66,11 @@ def knowledge_agent(s):
     searching = intent != 'general' or topic != 'none'
     query = search_query(s) if searching else q
     passages = search_knowledge(query) if searching else []
+    # Best match first, in the order of the [n] labels in the answer prompt. The passage text is not logged.
     detail = {'intent': intent, 'topic': topic, 'source': f'pinecone:{settings.kb_namespace}',
-              'sections': [p['section'] for p in passages],
+              'passages': [{'title': p['title'], 'section': p['section'], 'score': round(p['score'], 3)}
+                           for p in passages],
+              'cited': min(len(passages), CITED_PASSAGES),
               'needs_rewrite': bool(s.get('needs_rewrite')), 'query_rewritten': query != q}
     if searching and settings.rius_capture_content:
         detail['search_query'] = query  # customer text, so only with content capture on

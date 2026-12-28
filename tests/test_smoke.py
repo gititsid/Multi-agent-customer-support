@@ -25,7 +25,7 @@ def test_policy_question_answers_from_the_knowledge_base_with_sources(ask, fakes
 
     assert state.values['intent'] == 'policy'
     assert state.values['answer'] == ('Unopened items can be returned within 7 days of delivery.\n\n'
-                                      'Sources: BareONN Returns, Refunds & Hygiene Policy (§2. Standard Returns)')
+                                      'Sources:\nBareONN Returns, Refunds & Hygiene Policy\n  §2. Standard Returns')
     assert 'within 7 calendar days of delivery' in fakes.llm.calls[-1].user
 
 

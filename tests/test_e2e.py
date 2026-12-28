@@ -42,7 +42,7 @@ def test_a_full_support_conversation(client, fakes):
 
     policy = chat('What is the return window?', thread)
     assert policy['answer'] == ('Sealed products can be returned within 7 days.\n\n'
-                                'Sources: BareONN Returns, Refunds & Hygiene Policy (§2. Standard Returns)')
+                                'Sources:\nBareONN Returns, Refunds & Hygiene Policy\n  §2. Standard Returns')
 
     refund = chat('I want to return BO-100007, it is sealed', thread)
     assert refund['status'] == 'approval_required' and refund['approval']['type'] == 'refund'

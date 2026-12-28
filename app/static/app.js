@@ -14,8 +14,20 @@ function el(tag, cls, text) {
   return e
 }
 
+// Knowledge answers end with the Sources block from format_sources in knowledge.py: one document per line,
+// its sections indented below it.
+const SOURCES = '\n\nSources:\n';
+
 function bubble(text, cls) {
-  chat.append(el('div', 'bubble ' + cls, text));
+  const b = el('div', 'bubble ' + cls), i = text.lastIndexOf(SOURCES);
+  if (i < 0) b.textContent = text;
+  else {
+    const src = el('div', 'sources');
+    src.append(el('div', 'src-head', 'Sources'), ...text.slice(i + SOURCES.length).split('\n')
+      .map(line => line.startsWith('  ') ? el('div', 'src-section', line.trim()) : el('div', 'src-doc', line)));
+    b.append(text.slice(0, i), src)
+  }
+  chat.append(b);
   chat.scrollTop = chat.scrollHeight
 }
 async function post(url, data) {
@@ -94,11 +106,13 @@ function describe(kind, d) {
         text: d.error_type === 'decision_deferred' ? 'Decisions API deferred to the LLM (low confidence or order change)' : d.error_type + ': ' + d.message
       };
     case 'knowledge_agent': {
-      const n = (d.sections || []).length;
+      const ps = d.passages || [], docs = new Set(ps.map(p => p.title)).size;
       return {
         title: 'Knowledge agent', cls: 'agent',
-        text: n ? 'Answered from ' + plural(n, 'passage', 'passages') : d.intent === 'general' && d.topic === 'none' ? 'Answered without retrieval' : 'No matching passages found',
-        facts: [['topic', d.topic], ['query', d.query_rewritten ? 'rewritten' : null]], note: n ? d.sections.join(' · ') : ''
+        text: ps.length ? 'Retrieved ' + plural(ps.length, 'passage', 'passages') + ' from ' + plural(docs, 'document', 'documents')
+          : d.intent === 'general' && d.topic === 'none' ? 'No knowledge-base search: answered from memory and the recent conversation' : 'Nothing retrieved from ' + d.source,
+        facts: [['topic', d.topic], ['query', d.query_rewritten ? 'rewritten' : null]],
+        note: d.query_rewritten && d.search_query ? 'Search query: ' + d.search_query : ''
       };
     }
     case 'query_rewrite_fallback':

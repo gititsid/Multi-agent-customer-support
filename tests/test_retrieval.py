@@ -1,5 +1,6 @@
 import pytest
 
+from app.agents.nodes import knowledge
 from app.services.vectorstore import search_knowledge
 from tests.fakes import add_kb_chunk
 
@@ -37,3 +38,21 @@ def test_a_price_question_finds_the_company_profile_table(kb):
                  section='4. Product Range')
     passages = search_knowledge('price of the BareONN Refreshing Body Wash')
     assert passages[0]['title'] == 'BareONN Company Profile' and '₹299' in passages[0]['text']
+
+
+def test_the_trace_lists_every_passage_and_which_ones_the_reply_cites(kb, monkeypatch):
+    add_kb_chunk(kb.index, 'returns#0001', 'Damaged items must be reported within 48 hours of delivery.', 'returns',
+                 section='4. Damaged Items')
+    add_kb_chunk(kb.index, 'company#0003', PRICE_TABLE, 'company', title='BareONN Company Profile',
+                 section='4. Product Range')
+    logged = []
+    monkeypatch.setattr(knowledge, 'event', lambda tid, kind, detail: logged.append(detail))
+    out = knowledge.knowledge_agent({'question': 'How many days after delivery can I return an item?', 'thread_id': 't',
+                                     'intent': 'policy', 'topic': 'returns', 'history': [], 'profile': {}})
+    [detail] = logged
+    # Document, section and score of each passage, best first, without the passage text.
+    assert detail['passages'] == [{'title': p['title'], 'section': p['section'], 'score': round(p['score'], 3)}
+                                  for p in out['passages']]
+    sources = out['answer'].split('\n\nSources:\n')[1]
+    assert detail['cited'] == 3
+    assert ['§' + p['section'] in sources for p in detail['passages']] == [True, True, True, False]

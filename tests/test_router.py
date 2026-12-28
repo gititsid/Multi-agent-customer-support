@@ -69,8 +69,8 @@ def test_product_questions_use_the_product_prompt_and_search_every_topic(ask, fa
 
     assert ('query', 'kb-v1', None) in fakes.index.calls
     assert 'not a doctor' in fakes.llm.calls[-1].system
-    assert state.values['answer'] == ('Yes, it suits oily skin.\n\nSources: BareONN Product Usage, Ingredients & '
-                                      'Skin Sensitivity Policy (§2. Product Reference Guide)')
+    assert state.values['answer'] == ('Yes, it suits oily skin.\n\nSources:\nBareONN Product Usage, Ingredients & '
+                                      'Skin Sensitivity Policy\n  §2. Product Reference Guide')
 
 
 def test_general_chat_without_a_topic_skips_retrieval(ask, fakes):
@@ -87,7 +87,7 @@ def test_general_questions_about_bareonn_use_company_passages(ask, fakes):
     fakes.llm.reply('BareONN is a Mumbai-based men’s self-care brand.')
     state = ask('who are you guys?')
     assert 'based in Mumbai' in fakes.llm.calls[-1].user
-    assert state.values['answer'].endswith('Sources: BareONN Company Profile (§1. About BareONN)')
+    assert state.values['answer'].endswith('Sources:\nBareONN Company Profile\n  §1. About BareONN')
 
 
 def test_escalation_replies_with_contact_details(ask, fakes):

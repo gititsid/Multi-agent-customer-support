@@ -87,6 +87,33 @@ h2 {
   align-self: flex-end
 }
 
+.sources {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #cbd5e1;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #334155
+}
+
+.src-head {
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .05em;
+  text-transform: uppercase
+}
+
+.src-doc {
+  font-weight: 600;
+  margin-top: 4px
+}
+
+.src-section {
+  color: #475569;
+  padding-left: 12px
+}
+
 form {
   display: flex;
   gap: 8px;

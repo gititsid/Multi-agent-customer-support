@@ -54,7 +54,7 @@ def test_a_follow_up_is_embedded_as_the_rewritten_query(kb, logged):
     assert call.user.endswith('Latest customer message:\nhow much is it?')
     answer_prompt = kb.llm.calls[-1].user
     assert answer_prompt.endswith('Customer question:\nhow much is it?') and REWRITTEN not in answer_prompt
-    assert '₹299' in answer_prompt and out['answer'].endswith('Sources: BareONN Company Profile (§4. Product Range)')
+    assert '₹299' in answer_prompt and out['answer'].endswith('Sources:\nBareONN Company Profile\n  §4. Product Range')
 
 
 def test_the_rewrite_sees_only_the_last_six_messages(kb, logged):
