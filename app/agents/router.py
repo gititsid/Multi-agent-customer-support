@@ -300,6 +300,13 @@ def _classify(tid, prior, question, awaiting=None):
         return RouterDecision(intent='general'), 'default'
 
 
+def _action_topic(action):
+    """The policy area of an order request: tracking is shipping; cancelling or changing an order is cancellation."""
+    if action == 'status':
+        return 'shipping'
+    return 'cancellation' if action == 'cancel' or action.startswith('modify_') else 'none'
+
+
 def _apply_awaiting(decision, awaiting, question):
     """If the message answers what order_agent asked for, continue that request with the message as the detail.
     The new value always comes from the message itself; order_agent validates it."""
@@ -314,7 +321,7 @@ def _apply_awaiting(decision, awaiting, question):
     new_value = extract_new_value(change, question) if change in ('phone', 'pincode') or need == 'value' else None
     if new_value is None and need == 'value':
         new_value = question.strip() or None  # order_agent rejects it and asks again with the INVALID message
-    return RouterDecision(intent='order', order_id=decision.order_id, topic='cancellation', order_action=action,
+    return RouterDecision(intent='order', order_id=decision.order_id, topic=_action_topic(action), order_action=action,
                           new_value=new_value, answers_last_question=True)
 
 

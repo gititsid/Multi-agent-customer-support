@@ -170,6 +170,14 @@ def test_an_awaited_order_id_continues_the_request(strict, fakes, monkeypatch):
         ('order', 'modify_phone', 'BO-100001', None)
 
 
+@pytest.mark.parametrize('action,topic', [('status', 'shipping'), ('cancel', 'cancellation'),
+                                          ('modify_phone', 'cancellation'), ('other', 'none')])
+def test_a_continued_request_gets_the_topic_of_its_action(action, topic, strict, fakes, monkeypatch):
+    _scripted(monkeypatch, _ans(reply=0.95))
+    out = r.router(_turn('BO-100004', {'action': action, 'need': 'order_id', 'order_id': None}))
+    assert (out['order_action'], out['topic']) == (action, topic)
+
+
 def test_an_order_id_reply_can_also_carry_the_new_phone_number(strict, fakes, monkeypatch):
     _scripted(monkeypatch, _ans(reply=0.95))
     out = r.router(_turn('BO-100001, new number 9820011223', PHONE_ORDER_ID))
