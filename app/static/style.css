@@ -38,6 +38,31 @@ header p {
   border-radius: 30px
 }
 
+.header-side {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px
+}
+
+.signin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #475569;
+  font-size: 13px
+}
+
+select {
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  background: white;
+  color: #16223b;
+  font: inherit
+}
+
 main {
   display: grid;
   grid-template-columns: 1.6fr 1fr;
@@ -350,6 +375,10 @@ button {
 
   header {
     display: block
+  }
+
+  .header-side {
+    justify-content: flex-start
   }
 
   .chat {

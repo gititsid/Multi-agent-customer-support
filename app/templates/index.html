@@ -13,13 +13,20 @@
           <h1>Enterprise Multi-Agent Support</h1>
           <p>LangGraph · Pinecone knowledge base · Postgres memory · Human approval</p>
         </div>
-        <span class="tag">Customer support console</span>
+        <div class="header-side">
+          <label class="signin">Signed in as
+            <select id="customer">
+              <option value="">Guest (not signed in)</option>
+            </select>
+          </label>
+          <span class="tag">Customer support console</span>
+        </div>
       </header>
       <main>
         <section class="panel">
           <h2>Customer chat</h2>
           <div id="chat" class="chat">
-            <div class="bubble ai">Welcome! Try: “Where is BO-100004?”, “What is the return window?” or “Return BO-100007, it’s still sealed”.</div>
+            <div class="bubble ai">Welcome! Try “Where is BO-100004?” or “What is the return window?”. To see your own orders, or to cancel, change or return one, sign in with the “Signed in as” menu.</div>
           </div>
           <div id="approval" class="approval hidden">
             <strong>Human review required</strong>
@@ -39,7 +46,7 @@
           <div id="events" class="events">Agent events will appear here.</div>
           <h2 class="subhead">Escalation tickets</h2>
           <div id="tickets" class="tickets">No tickets yet.</div>
-          <div class="hint">13 BareONN demo orders (BO-100001 to BO-100013) are seeded from data/orders.json. Policy answers come from the BareONN PDFs ingested into Pinecone. Visit /api/knowledge and /api/orders to inspect demo records. Approved refunds, cancellations and changes modify demo data only.</div>
+          <div class="hint">14 BareONN demo orders (BO-100001 to BO-100014) for 11 demo customers are seeded from data/orders.json and data/customers.json. Sign in with the “Signed in as” menu to ask “Where is my order?” or to cancel, change or return your own orders; guests can only check a status by order ID. Aarav Mehta has two orders on the way. Policy answers come from the BareONN PDFs ingested into Pinecone. Visit /api/knowledge and /api/orders to inspect demo records. Approved refunds, cancellations and changes modify demo data only.</div>
         </aside>
       </main>
     </div>
