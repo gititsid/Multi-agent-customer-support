@@ -1,4 +1,5 @@
 """Test setup: no real cloud services, and only a disposable Postgres given by TEST_DATABASE_URL."""
+import json
 import os
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ settings.database_url = TEST_DB
 settings.enable_nemo = False
 settings.llm_provider = 'groq'
 settings.router_provider = 'llm'  # tests queue fake LLM router outputs; Decisions tests opt in per test
+settings.session_secret = 'test-session-secret'  # signs the sign-in cookie of every TestClient
 for _key in ('groq_api_key', 'gemini_api_key', 'pinecone_api_key', 'rius_api_key',
              'aws_access_key_id', 'aws_secret_access_key', 'aws_session_token'):
     setattr(settings, _key, '')
@@ -139,11 +141,19 @@ def decide(graph):
     return _decide
 
 
+def _customer_name(customer_id):
+    """The demo customer's name, which /api/chat takes from the sign-in cookie."""
+    from app.db import DATA
+    return {c['id']: c['name'] for c in json.loads((DATA / 'customers.json').read_text())}.get(customer_id)
+
+
 @pytest.fixture
 def ask(graph):
-    """Run one turn the way /api/chat does and return the graph state snapshot."""
+    """Run one turn the way /api/chat does and return the graph state snapshot. customer is the signed-in
+    customer's ID (None for a guest); /api/chat's thread-owner check is tested through the API instead."""
 
-    def _ask(question, thread='thread-1'):
-        return _run_turn(graph, thread, {'question': question, 'thread_id': thread}, user_msg=question)
+    def _ask(question, thread='thread-1', customer=None):
+        return _run_turn(graph, thread, {'question': question, 'thread_id': thread, 'customer_id': customer,
+                                         'customer_name': _customer_name(customer)}, user_msg=question)
 
     return _ask

@@ -1,7 +1,8 @@
 """FastAPI API: real cloud services, durable conversation, thread-scoped Postgres memory."""
-import uuid, logging
+import uuid, logging, secrets
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Annotated
 import rius
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
@@ -9,17 +10,31 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
 from app.config import settings
-from app.db import (init, connect, event, documents, escalations, history, get_memory,
-                    buffer_events, finish_turn, open_pool, close_pool, checkpoint_pool)
+from app.db import (init, connect, event, documents, escalations, history, get_memory, customers, get_customer,
+                    turn_context, is_new_thread, buffer_events, finish_turn, open_pool, close_pool, checkpoint_pool)
 from app.services import vectorstore
 from app.services.guardrails import validate
-from app.services.memory import PROFILE_FIELDS, memory_job, normalise, update_memory
+from app.services.memory import HISTORY_LIMIT, PROFILE_FIELDS, memory_job, normalise, update_memory
 from app.agents.graph import build
+
+
+def _session_secret():
+    """SESSION_SECRET signs the sign-in cookie. Without it each process makes up its own secret, so a restart
+    signs everyone out (and several workers would reject each other's cookies)."""
+    if settings.session_secret:
+        return settings.session_secret
+    logging.getLogger(__name__).warning('SESSION_SECRET is not set: using a random secret, so sign-ins reset '
+                                        'when the server restarts.')
+    return secrets.token_urlsafe(32)
 
 
 BASE = Path(__file__).parent
 app = FastAPI(title='Enterprise Multi-Agent Support')
+# Demo sign-in: a signed (readable but tamper-proof) cookie that holds only the customer's ID and name.
+app.add_middleware(SessionMiddleware, secret_key=_session_secret(), session_cookie='bareonn_session',
+                   max_age=7 * 24 * 3600, same_site='lax', https_only=settings.session_https_only)
 app.mount('/static', StaticFiles(directory=BASE/'static'), name='static')
 templates = Jinja2Templates(directory=BASE/'templates')
 workflow = None
@@ -63,6 +78,9 @@ class ApprovalRequest(BaseModel):
     thread_id: str
     approved: bool
 
+class SessionRequest(BaseModel):
+    customer_id: Annotated[str, Field(pattern=r'^CUST-\d{3}$')] | None = None  # None signs out (guest)
+
 def run(thread_id, graph_input):
     """Run the graph and return (API response, graph output), without reading the checkpoint back.
 
@@ -84,14 +102,53 @@ def _reply(result):
     return result['answer'] if result and result['status'] == 'completed' else None
 
 
+def _signed_in(request):
+    return {'customer_id': request.session.get('customer_id'), 'name': request.session.get('name')}
+
+
+@app.get('/api/customers')
+def customer_list():
+    # Demo sign-in menu. Development-only, like the inspection endpoints: a real login replaces it.
+    return [{'id': r['id'], 'name': r['name']} for r in customers()]
+
+
+@app.get('/api/session')
+def session_info(request: Request):
+    return _signed_in(request)
+
+
+@app.post('/api/session')
+def sign_in(req: SessionRequest, request: Request):
+    """Demo sign-in as a seeded customer, or sign out with customer_id null. An unknown ID changes nothing."""
+    customer = get_customer(req.customer_id) if req.customer_id else None
+    if req.customer_id and not customer:
+        raise HTTPException(404, 'Unknown customer')
+    request.session.clear()
+    if customer:
+        request.session.update(customer_id=customer['id'], name=customer['name'])
+    return _signed_in(request)
+
+
+WRONG_SIGN_IN = 'This conversation belongs to a different sign-in. Start a new case.'
+
+
 @app.post('/api/chat')
 @rius.observe
-def chat(req: ChatRequest, background_tasks: BackgroundTasks):
+def chat(req: ChatRequest, request: Request, background_tasks: BackgroundTasks):
+    customer = request.session.get('customer_id')  # from the signed cookie: no query
     thread = req.thread_id or str(uuid.uuid4())
+    ctx = None
     if req.thread_id:
+        # The memory loader's query, run here so a request for someone else's conversation is refused before
+        # anything is written. load_memory reuses the result, so the owner check costs no extra query.
+        ctx = turn_context(thread, history_limit=HISTORY_LIMIT)
+        if not is_new_thread(ctx) and ctx['owner'] != customer:
+            raise HTTPException(403, WRONG_SIGN_IN)
         old = workflow.get_state({'configurable': {'thread_id': thread}})
         if old.interrupts:
             raise HTTPException(409,'Resolve pending human approval before sending another message.')
+    # Whoever starts a conversation owns it, including a brand-new thread_id the client chose. Guests own nothing.
+    owner = customer if ctx is None or is_new_thread(ctx) else None
     started = datetime.now(timezone.utc)
     result, out, blocked = None, None, False
     # Node events are buffered and saved with both messages in one write when the turn ends,
@@ -104,12 +161,16 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
                 event(thread,'guardrail_blocked',{'reason':str(e)})
                 result, blocked = {'thread_id':thread,'status':'completed','answer':BLOCKED_REPLY}, True
             else:
-                result, out = run(thread, {'question':req.question,'thread_id':thread})
+                result, out = run(thread, {'question':req.question,'thread_id':thread,'customer_id':customer,
+                                           'customer_name':request.session.get('name'),
+                                           'turn_context':ctx})
         except Exception as e:
             logging.getLogger(__name__).exception('Chat workflow failed')
             event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
         finally:
-            finish_turn(thread, buffered, user_msg=req.question, user_at=started, assistant_msg=_reply(result))
+            # Saves the owner too, also when the turn paused for approval, was blocked or failed.
+            finish_turn(thread, buffered, user_msg=req.question, user_at=started, assistant_msg=_reply(result),
+                        owner=owner)
     if result is None:
         raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.')
     # Only turns where the router saw a new profile choice or another personal fact update memory. The update
@@ -159,7 +220,8 @@ def knowledge():
 def orders():
     # Local teaching dashboard only: protect this endpoint before internet deployment.
     with connect() as c:
-        rows=c.execute('SELECT id,product,status,amount,payment_mode,refunded FROM orders ORDER BY id').fetchall()
+        rows=c.execute('SELECT id,customer_id,product,status,amount,payment_mode,refunded,placed_at,courier,tracking_number,'
+                       'expected_delivery_at FROM orders ORDER BY id').fetchall()
     return {'orders':[dict(r,amount=float(r['amount'])) for r in rows]}
 
 @app.get('/api/escalations')
@@ -176,8 +238,10 @@ def memory_info(thread_id: str):
     # Never expose this unauthenticated in public deployments.
     row = get_memory(thread_id)
     p = normalise(row)
+    # A signed-in conversation has a row from its first message that only names its owner (updated_at NULL).
+    updated = row['updated_at'] if row else None
     return {'thread_id':thread_id,'profile':{k:p[k] for k in PROFILE_FIELDS},'notes':p['notes'],
-            'thread_summary':p['thread_summary'],'updated_at':row['updated_at'].isoformat() if row else None}
+            'thread_summary':p['thread_summary'],'updated_at':updated.isoformat() if updated else None}
 
 @app.get('/api/refund-requests/{thread_id}')
 def refund_requests(thread_id: str):

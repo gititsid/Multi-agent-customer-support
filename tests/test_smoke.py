@@ -3,11 +3,11 @@ from app.agents.router import RouterDecision
 from tests.fakes import add_kb_chunk
 
 
-def test_status_question_reports_order_in_rupees(ask, fakes):
+def test_status_question_is_answered_from_a_template(ask, fakes):
     fakes.llm.structured(RouterDecision, RouterDecision(intent='order', order_id='BO-100004', order_action='status'))
     state = ask('Where is BO-100004?')
     assert state.values['intent'] == 'order'
-    assert state.values['answer'] == 'Order BO-100004 status: In Transit. Amount: ₹299.00.'
+    assert state.values['answer'].startswith('Order BO-100004\nStatus: In Transit\n')
     assert len(fakes.llm.calls) == 1  # the router only
 
 

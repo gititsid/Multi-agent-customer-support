@@ -12,6 +12,9 @@ from app.services.memory import HISTORY_LIMIT, profile_text
 from app.services.vectorstore import search_knowledge
 
 PROMPTS = {'policy': prompts.POLICY, 'product': prompts.PRODUCT, 'general': prompts.GENERAL}
+# General replies only search for questions about BareONN or its products, so small talk and questions such as
+# "do you know my name?" never end with Sources the answer didn't use.
+GENERAL_SEARCH_TOPICS = ('company', 'product')
 ANSWER_CONTEXT_MESSAGES = 6  # recent messages shown to product and policy answers
 REWRITE_CONTEXT_MESSAGES = 6  # recent messages the query rewrite sees: the window the router judged the follow-up on
 CITED_PASSAGES = 3  # top passages listed under Sources in the reply; the trace event logs this as `cited`
@@ -63,14 +66,14 @@ def knowledge_agent(s):
     if intent == 'product' and topic == 'none':
         topic = 'product'
     # Small talk and memory questions don't need retrieval; policy and product questions always do.
-    searching = intent != 'general' or topic != 'none'
+    searching = intent != 'general' or topic in GENERAL_SEARCH_TOPICS
     query = search_query(s) if searching else q
     passages = search_knowledge(query) if searching else []
     # Best match first, in the order of the [n] labels in the answer prompt. The passage text is not logged.
     detail = {'intent': intent, 'topic': topic, 'source': f'pinecone:{settings.kb_namespace}',
               'passages': [{'title': p['title'], 'section': p['section'], 'score': round(p['score'], 3)}
                            for p in passages],
-              'cited': min(len(passages), CITED_PASSAGES),
+              'cited': min(len(passages), CITED_PASSAGES), 'searched': searching,
               'needs_rewrite': bool(s.get('needs_rewrite')), 'query_rewritten': query != q}
     if searching and settings.rius_capture_content:
         detail['search_query'] = query  # customer text, so only with content capture on
@@ -78,7 +81,10 @@ def knowledge_agent(s):
     if intent != 'general' and not passages:
         return {'passages': [], 'answer': NOT_FOUND}
 
-    parts = [f"Customer profile (what the customer told you in this conversation):\n{profile_text(s.get('profile'))}"]
+    parts = []
+    if s.get('customer_name'):
+        parts.append(f"Signed-in customer: {s['customer_name']} (the name on their BareONN account)")
+    parts.append(f"Customer profile (what the customer told you in this conversation):\n{profile_text(s.get('profile'))}")
     summary = (s.get('profile') or {}).get('thread_summary')
     if summary:
         parts.append(f'Earlier conversation (summary):\n{summary}')

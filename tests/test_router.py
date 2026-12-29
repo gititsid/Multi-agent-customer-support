@@ -29,7 +29,7 @@ def test_router_falls_back_to_general_when_the_llm_fails(ask, fakes):
 
 def test_order_id_carries_over_to_a_follow_up_turn(ask, fakes):
     fakes.llm.structured(RouterDecision, RouterDecision(intent='order', order_id='BO-100004', order_action='status'),
-                         RouterDecision(intent='order', order_action='status'))
+                         RouterDecision(intent='order', order_action='status', same_order=True))
     ask('Where is BO-100004?')
     state = ask('has it shipped yet?')
     assert state.values['order_id'] == 'BO-100004'

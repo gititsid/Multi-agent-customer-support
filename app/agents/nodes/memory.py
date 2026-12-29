@@ -7,8 +7,11 @@ from app.services.memory import HISTORY_LIMIT, normalise, set_fields, summary_du
 
 @rius.observe
 def load_memory(s):
-    ctx = db.turn_context(s['thread_id'], history_limit=HISTORY_LIMIT)
+    # On a follow-up, /api/chat already ran this query to check the thread's owner, so reuse its result.
+    ctx = s.get('turn_context') or db.turn_context(s['thread_id'], history_limit=HISTORY_LIMIT)
     profile = normalise(ctx['memory'])
     db.event(s['thread_id'], 'memory_loaded', {'fields': set_fields(profile), 'notes': len(profile['notes']),
                                                'has_summary': bool(profile['thread_summary'])})
-    return {'profile': profile, 'history': ctx['history'], 'summary_due': summary_due(ctx['unsummarised'])}
+    # turn_context is cleared so it is never kept in the checkpoint.
+    return {'profile': profile, 'history': ctx['history'], 'summary_due': summary_due(ctx['unsummarised']),
+            'turn_context': None}

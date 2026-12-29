@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     rius_service_name: str = 'enterprise-multi-agent'
     rius_capture_content: bool = False
     enable_nemo: bool = True
+    session_secret: str = ''  # signs the demo sign-in cookie; empty means a random secret for each server process
+    session_https_only: bool = False  # true when served over HTTPS, so the cookie is never sent over plain HTTP
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
     

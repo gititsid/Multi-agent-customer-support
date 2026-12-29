@@ -4,6 +4,7 @@ import pytest
 from app.agents.router import RouterDecision
 from app.db import connect, get_memory, save_memory
 from app.services.memory import MAX_NOTES, MemoryUpdate, memory_job, profile_text, update_memory
+from tests.demo_data import AARAV, sign_in
 
 KB_NAMESPACE = 'kb-v1'
 
@@ -91,8 +92,8 @@ def test_duplicate_notes_keep_the_newest(db, fakes):
     assert get_memory('t1')['notes'] == ['Customer travels often.', 'customer likes MINT.']
 
 
-@pytest.mark.parametrize('note', ['Customer ordered BO-100004.', 'Customer phone is 98200 11223.',
-                                  'Customer email is sid@example.com.'])
+@pytest.mark.parametrize('note', ['Customer ordered BO-100004.', 'Customer ordered B0-100004.',
+                                  'Customer phone is 98200 11223.', 'Customer email is sid@example.com.'])
 def test_notes_with_order_ids_phones_or_emails_are_dropped(db, fakes, note):
     fakes.memory_llm.structured(MemoryUpdate, MemoryUpdate(notes=['Customer is allergic to menthol.', note]))
     extract('t1', 'x', 'ok')
@@ -250,9 +251,11 @@ def test_a_turn_paused_for_approval_still_updates_memory(client, fakes):
     fakes.llm.structured(RouterDecision, RouterDecision(intent='returns', return_reason='change_of_mind', opened=False,
                                                         personal_fact=True))
     fakes.memory_llm.structured(MemoryUpdate, MemoryUpdate(notes=['Customer is travelling until Friday.']))
+    sign_in(client, AARAV)
     body = client.post('/api/chat', json={'question': "Return BO-100007, it's sealed. I'm travelling until Friday."}).json()
     assert body['status'] == 'approval_required'
-    assert get_memory(body['thread_id'])['notes'] == ['Customer is travelling until Friday.']
+    row = get_memory(body['thread_id'])
+    assert row['notes'] == ['Customer is travelling until Friday.'] and row['customer_id'] == AARAV
     assert 'assistant: (waiting for human approval)' in fakes.memory_llm.calls[0].user
 
 
@@ -260,8 +263,8 @@ def test_a_reply_to_an_awaited_question_carries_no_profile_data(ask, fakes):
     fakes.llm.structured(RouterDecision,
                          RouterDecision(intent='order', order_id='BO-100001', order_action='modify_phone'),
                          RouterDecision(intent='order', answers_last_question=True, skin_type='oily', personal_fact=True))
-    ask('I need to change the phone number on BO-100001')
-    state = ask('9820011223')
+    ask('I need to change the phone number on BO-100001', customer=AARAV)
+    state = ask('9820011223', customer=AARAV)
     assert state.values['profile_update'] == {} and state.values['personal_fact'] is False
 
 

@@ -12,10 +12,10 @@ def _noul(p):
     return SimpleNamespace(noul=p, confidence=max(p, 1 - p))
 
 
-def _ans(reply=None, personal_fact=0.0, dispute=None, rewrite=None, **choices):
+def _ans(reply=None, personal_fact=0.0, dispute=None, rewrite=None, same_order=None, **choices):
     """Fake Decisions answers. reply is P(true) for the yes/no reply_to_prompt question, when it was asked;
-    personal_fact is P(true) for the personal-fact gate; dispute is P(true) for disputes_answer, and rewrite is
-    P(true) for needs_rewrite, when they were asked."""
+    personal_fact is P(true) for the personal-fact gate; dispute is P(true) for disputes_answer, rewrite is
+    P(true) for needs_rewrite, and same_order is P(true) for same_order, when they were asked."""
     base = {'intent': 'general', 'topic': 'none', 'order_action': 'status', 'return_reason': 'unknown',
             'opened': 'not_stated', 'escalation_reason': 'other', 'skin_type': 'not_stated', 'hair_type': 'not_stated',
             'sensitivity': 'not_stated', 'contact_preference': 'not_stated'}
@@ -29,6 +29,8 @@ def _ans(reply=None, personal_fact=0.0, dispute=None, rewrite=None, **choices):
         answers['disputes_answer'] = _noul(dispute)
     if rewrite is not None:
         answers['needs_rewrite'] = _noul(rewrite)
+    if same_order is not None:
+        answers['same_order'] = _noul(same_order)
     return answers
 
 

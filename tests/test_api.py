@@ -21,3 +21,12 @@ def test_knowledge_lists_ingested_documents(client):
     assert body['documents'] == [{'slug': 'bareonn-returns-refunds-hygiene-policy',
                                   'title': 'BareONN Returns, Refunds & Hygiene Policy', 'doc_code': 'POL-RET-02',
                                   'topic': 'returns', 'chunks': 14}]
+
+
+def test_orders_endpoint_shows_owners_and_tracking(client):
+    orders = {o['id']: o for o in client.get('/api/orders').json()['orders']}
+    assert len(orders) == 14
+    assert (orders['BO-100004']['customer_id'], orders['BO-100004']['courier'],
+            orders['BO-100004']['tracking_number']) == ('CUST-004', 'Blue Dart', 'BD7845120369')
+    assert orders['BO-100004']['placed_at'] and orders['BO-100004']['expected_delivery_at']
+    assert orders['BO-100001']['courier'] is None and orders['BO-100007']['expected_delivery_at'] is None
