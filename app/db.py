@@ -14,7 +14,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from app.config import settings
-from app.domain.rules import cancellation_eligibility, modification_eligibility, normalise_new_value, return_eligibility
+from app.domain.rules import (OPEN_STATUSES, cancellation_eligibility, modification_eligibility, normalise_new_value,
+                              return_eligibility)
 
 
 DATA=Path(__file__).resolve().parents[1]/'data'
@@ -23,6 +24,8 @@ DATA=Path(__file__).resolve().parents[1]/'data'
 ORDER_COLUMNS = (
     'customer_phone TEXT', 'product TEXT', 'category TEXT', 'payment_mode TEXT', 'address TEXT',
     'pin_code TEXT', 'delivered_at TIMESTAMPTZ', 'final_sale BOOLEAN DEFAULT FALSE', 'alternate_phone TEXT',
+    'customer_id TEXT REFERENCES customers(id)', 'placed_at TIMESTAMPTZ', 'courier TEXT', 'tracking_number TEXT',
+    'expected_delivery_at TIMESTAMPTZ',
 )
 # Columns an approved modification may write (the names come from app.domain.rules, never from input).
 MODIFIABLE_COLUMNS = {'address', 'pin_code', 'customer_phone', 'alternate_phone'}
@@ -88,8 +91,10 @@ def connect():
 
 
 _SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS customers(id TEXT PRIMARY KEY,name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount NUMERIC(12,2),delivered BOOLEAN DEFAULT FALSE,refunded BOOLEAN DEFAULT FALSE);
 {''.join(f'ALTER TABLE orders ADD COLUMN IF NOT EXISTS {column};' for column in ORDER_COLUMNS)}
+CREATE INDEX IF NOT EXISTS orders_customer_recent ON orders(customer_id,placed_at DESC);
 CREATE TABLE IF NOT EXISTS events(id UUID PRIMARY KEY,thread_id TEXT,kind TEXT,detail JSONB,created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id,created_at);
 CREATE TABLE IF NOT EXISTS messages(id UUID PRIMARY KEY,thread_id TEXT,role TEXT,content TEXT,created_at TIMESTAMPTZ DEFAULT now());
@@ -111,7 +116,8 @@ CREATE TABLE IF NOT EXISTS thread_memory(thread_id TEXT PRIMARY KEY,customer_id 
 """
 # The older refund_requests, memory_facts, memories and knowledge_documents tables are no longer used.
 # They are not created any more, but existing ones are left untouched.
-# thread_memory.customer_id is reserved for a future verified login; no code reads or writes it yet.
+# thread_memory.customer_id is the conversation's owner: the signed-in customer who started it (finish_turn
+# writes it, /api/chat checks it through turn_context). It is NULL for guest conversations.
 
 
 def migrate():
@@ -121,19 +127,48 @@ def migrate():
             c.execute(_SCHEMA)
 
 
+_SEED_COLUMNS = ('id', 'customer_id', 'customer', 'customer_phone', 'product', 'category', 'amount', 'payment_mode',
+                 'status', 'address', 'pin_code', 'delivered', 'delivered_at', 'refunded', 'final_sale', 'placed_at',
+                 'courier', 'tracking_number', 'expected_delivery_at')
+# What seeding fills on an order that already exists: only these columns, and only where they are NULL, so an
+# order keeps its status, address, phone and refund. placed_at keeps its seeded distance from the order's own
+# delivered_at, so an order seeded weeks ago is never placed after it was delivered.
+_BACKFILL = {
+    'customer_id': 'COALESCE(orders.customer_id,EXCLUDED.customer_id)',
+    'placed_at': 'COALESCE(orders.placed_at,orders.delivered_at-(EXCLUDED.delivered_at-EXCLUDED.placed_at),EXCLUDED.placed_at)',
+    'courier': 'COALESCE(orders.courier,EXCLUDED.courier)',
+    'tracking_number': 'COALESCE(orders.tracking_number,EXCLUDED.tracking_number)',
+    'expected_delivery_at': 'COALESCE(orders.expected_delivery_at,EXCLUDED.expected_delivery_at)',
+}
+# The WHERE skips rows with nothing to fill, so seeding again rewrites no row.
+_SEED_ORDERS = (
+    f"INSERT INTO orders({','.join(_SEED_COLUMNS)}) VALUES({','.join(f'%({k})s' for k in _SEED_COLUMNS)}) "
+    f"ON CONFLICT (id) DO UPDATE SET {','.join(f'{k}={v}' for k, v in _BACKFILL.items())} "
+    f"WHERE ({','.join(f'orders.{k}' for k in _BACKFILL)}) IS DISTINCT FROM ({','.join(_BACKFILL.values())})")
+
+
 def seed_orders(c):
-    """Insert demo orders that are missing. delivered_days_ago becomes a timestamp relative to now."""
+    """Insert missing demo customers and orders, and fill the tracking columns that existing orders lack.
+    Day counts in orders.json become timestamps relative to now. Idempotent: see _BACKFILL."""
     now = datetime.now(timezone.utc)
+
+    def ago(days):
+        return None if days is None else now - timedelta(days=days)
+
+    def ahead(days):
+        return None if days is None else now + timedelta(days=days)
+
+    customers = [(x['id'], x['name']) for x in json.loads((DATA/'customers.json').read_text())]
     rows = []
     for o in json.loads((DATA/'orders.json').read_text()):
-        days = o['delivered_days_ago']
-        delivered_at = None if days is None else now - timedelta(days=days)
-        rows.append((o['id'],o['customer'],o['customer_phone'],o['product'],o['category'],o['amount'],o['payment_mode'],
-                     o['status'],o['address'],o['pin_code'],delivered_at is not None,delivered_at,o['refunded'],o['final_sale']))
+        delivered_at = ago(o['delivered_days_ago'])
+        rows.append({**{k: o[k] for k in _SEED_COLUMNS if k in o}, 'delivered': delivered_at is not None,
+                     'delivered_at': delivered_at, 'placed_at': ago(o['placed_days_ago']),
+                     'expected_delivery_at': ahead(o['expected_delivery_in_days'])})
     with c.cursor() as cur:
-        cur.executemany('INSERT INTO orders(id,customer,customer_phone,product,category,amount,payment_mode,status,address,pin_code,'
-                        'delivered,delivered_at,refunded,final_sale) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) '
-                        'ON CONFLICT (id) DO NOTHING', rows)
+        # Customers first: orders.customer_id references them.
+        cur.executemany('INSERT INTO customers(id,name) VALUES(%s,%s) ON CONFLICT (id) DO NOTHING', customers)
+        cur.executemany(_SEED_ORDERS, rows)
 
 
 def init():
@@ -167,9 +202,13 @@ def event(thread,kind,detail):
     with connect() as c:c.execute('INSERT INTO events(id,thread_id,kind,detail) VALUES(%s,%s,%s,%s::jsonb)',(uuid.uuid4(),thread,kind,json.dumps(detail,default=str)))
 
 
-def finish_turn(thread, events, user_msg=None, user_at=None, assistant_msg=None):
+def finish_turn(thread, events, user_msg=None, user_at=None, assistant_msg=None, owner=None):
     """Save a turn's user message, assistant reply and buffered events in one statement.
-    Explicit timestamps keep the user message before the events and the reply after them."""
+    Explicit timestamps keep the user message before the events and the reply after them.
+
+    owner is the signed-in customer starting the thread. The same statement records them as its owner
+    (thread_memory.customer_id) whether or not there is a reply yet, so a first message that pauses for
+    approval, is blocked or fails still belongs to them. An existing thread_memory row is never changed."""
     now = datetime.now(timezone.utc)
     messages = []
     if user_msg is not None:
@@ -178,18 +217,21 @@ def finish_turn(thread, events, user_msg=None, user_at=None, assistant_msg=None)
         # Strictly after the user message and every event, so ordering never depends on the random ids.
         latest = max([now, *(m[2] for m in messages), *(e[3] for e in events)])
         messages.append(('assistant', assistant_msg, latest + timedelta(microseconds=1)))
-    if not messages and not events:
+    if not messages and not events and not owner:
         return
+    # updated_at stays NULL: the row holds no memory yet (save_memory sets it and never touches customer_id).
+    owner_insert = ('o AS (INSERT INTO thread_memory(thread_id,customer_id,updated_at) VALUES(%(t)s,%(owner)s,NULL) '
+                    'ON CONFLICT (thread_id) DO NOTHING RETURNING 1), ') if owner else ''
     with connect() as c:
         c.execute(
-            'WITH m AS (INSERT INTO messages(id,thread_id,role,content,created_at) '
+            'WITH ' + owner_insert + 'm AS (INSERT INTO messages(id,thread_id,role,content,created_at) '
             '  SELECT id,%(t)s,role,content,ts FROM unnest(%(mid)s::uuid[],%(mrole)s::text[],%(mtext)s::text[],%(mts)s::timestamptz[]) '
             '  AS x(id,role,content,ts) RETURNING 1), '
             'e AS (INSERT INTO events(id,thread_id,kind,detail,created_at) '
             '  SELECT id,thread_id,kind,detail::jsonb,ts FROM unnest(%(eid)s::uuid[],%(ethread)s::text[],%(ekind)s::text[],'
             '  %(edetail)s::text[],%(ets)s::timestamptz[]) AS y(id,thread_id,kind,detail,ts) RETURNING 1) '
             'SELECT (SELECT count(*) FROM m) AS messages,(SELECT count(*) FROM e) AS events',
-            {'t': thread,
+            {'t': thread, 'owner': owner,
              'mid': [uuid.uuid4() for _ in messages], 'mrole': [m[0] for m in messages],
              'mtext': [m[1] for m in messages], 'mts': [m[2] for m in messages],
              'eid': [uuid.uuid4() for _ in events], 'ethread': [e[0] for e in events], 'ekind': [e[1] for e in events],
@@ -212,16 +254,26 @@ _SUMMARY_UPTO = "coalesce((SELECT summary_upto FROM thread_memory WHERE thread_i
 
 def turn_context(thread_id, history_limit=10):
     """Everything a turn needs from Postgres in one round trip: the thread's memory row (or None), its last
-    history_limit messages (oldest first) and how many of its messages are not in the summary yet."""
+    history_limit messages (oldest first), how many of its messages are not in the summary yet, and its owner
+    (thread_memory.customer_id: the signed-in customer who started it, or None)."""
     with connect() as c:
         row = c.execute(
             f"SELECT {_MEMORY_JSON} AS memory,"
+            "       (SELECT customer_id FROM thread_memory WHERE thread_id=%(t)s) AS owner,"
             "       (SELECT coalesce(json_agg(json_build_object('role',h.role,'content',h.content) ORDER BY h.created_at,h.id),'[]') "
             "        FROM (SELECT id,role,content,created_at FROM messages WHERE thread_id=%(t)s "
             "              ORDER BY created_at DESC,id DESC LIMIT %(hl)s) h) AS history,"
             f"       (SELECT count(*) FROM messages WHERE thread_id=%(t)s AND created_at>{_SUMMARY_UPTO}) AS unsummarised",
             {'t': thread_id, 'hl': history_limit}).fetchone()
-    return {'memory': row['memory'], 'history': row['history'], 'unsummarised': row['unsummarised']}
+    return {'memory': row['memory'], 'history': row['history'], 'unsummarised': row['unsummarised'],
+            'owner': row['owner']}
+
+
+def is_new_thread(ctx):
+    """True if turn_context found nothing for the thread: no thread_memory row and no messages, so whoever sends
+    the first message starts it. Without a row, summary_upto falls back to -infinity, so unsummarised then counts
+    every message of the thread."""
+    return ctx['memory'] is None and ctx['unsummarised'] == 0
 
 
 def memory_for_update(thread_id, keep=10):
@@ -261,13 +313,36 @@ def documents():
                          'FROM documents ORDER BY doc_type,title').fetchall()
 
 
+def customers():
+    """The demo customers, for the console's sign-in menu."""
+    with connect() as c:return c.execute('SELECT id,name FROM customers ORDER BY id').fetchall()
+
+
+def get_customer(customer_id):
+    with connect() as c:return c.execute('SELECT id,name FROM customers WHERE id=%s',(customer_id,)).fetchone()
+
+
 def _order(row):
     if row: row['amount']=float(row['amount'])
     return row
 
 
-def get_order(order_id):
-    with connect() as c:return _order(c.execute('SELECT * FROM orders WHERE id=%s',(order_id,)).fetchone())
+def get_order(order_id, customer_id=None):
+    """The order, or None. With customer_id, only if that customer owns it, so another customer's order looks
+    exactly like a wrong ID."""
+    with connect() as c:
+        if not customer_id:
+            return _order(c.execute('SELECT * FROM orders WHERE id=%s',(order_id,)).fetchone())
+        return _order(c.execute('SELECT * FROM orders WHERE id=%s AND customer_id=%s',(order_id,customer_id)).fetchone())
+
+
+def customer_orders(customer_id, limit=5):
+    """A customer's recent orders in one query: those still in progress first, then the rest, newest first."""
+    with connect() as c:
+        rows = c.execute('SELECT * FROM orders WHERE customer_id=%s '
+                         'ORDER BY coalesce(status = ANY(%s), FALSE) DESC, placed_at DESC NULLS LAST, id DESC LIMIT %s',
+                         (customer_id, list(OPEN_STATUSES), limit)).fetchall()
+    return [_order(r) for r in rows]
 
 
 def _is_first_order(c, order):

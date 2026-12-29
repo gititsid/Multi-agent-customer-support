@@ -31,6 +31,8 @@ CLAIM_WINDOWS = {                          # zero-cost exceptions (Table 1)
     'defect': timedelta(days=14),
 }
 FIRST_ORDER_WINDOW = timedelta(days=14)
+# "Return my order" without an order ID looks at orders delivered within the longest of these windows (14 days).
+RETURN_LOOKUP_WINDOW = max(RETURN_WINDOW, FIRST_ORDER_WINDOW, *CLAIM_WINDOWS.values())
 FIRST_ORDER_CAP = 349.0
 REVERSE_PICKUP_FEE = 49.0
 
@@ -131,12 +133,14 @@ def _first_order_guarantee(order, age, is_first_order, reason):
                        'showing the batch number.', credit, ('store_credit',))
 
 
+SKIN_REACTION = "A skin reaction isn't handled as a routine return. It goes to our Quality & Safety Specialist."
+
+
 def return_eligibility(order, reason, opened, now, is_first_order):
     """Decide a return or refund request for a delivered order (POL-RET-02)."""
     oid, reason = order['id'], reason or 'unknown'
     if reason == 'skin_reaction':
-        return Eligibility('escalate', 'skin_reaction',
-                           "A skin reaction isn't handled as a routine return. It goes to our Quality & Safety Specialist.")
+        return Eligibility('escalate', 'skin_reaction', SKIN_REACTION)
     if order.get('refunded'):
         return Eligibility('ineligible', 'already_refunded', f'Order {oid} has already been refunded.')
     if order.get('status') == 'Cancelled':
@@ -188,6 +192,8 @@ def return_eligibility(order, reason, opened, now, is_first_order):
 # Cancellation and modification (POL-CAN-03). Stages: Order Placed -> Packed -> In Transit -> Out for Delivery.
 
 DISPATCHED = ('In Transit', 'Out for Delivery')
+# Orders not delivered, cancelled or refunded yet. A lost parcel counts: the customer is still waiting for it.
+OPEN_STATUSES = ('Order Placed', 'Packed', 'In Transit', 'Out for Delivery', 'Lost in transit')
 
 
 def _refuse_at_doorstep(order):
@@ -277,8 +283,32 @@ def modification_eligibility(order, change):
     return Eligibility('ineligible', 'not_modifiable', f"Order {oid} can't be changed ({status}). {SUPPORT_CONTACT}")
 
 
-# ORDER_ID_PATTERN and PHONE_PATTERN are also used to keep order IDs and phone numbers out of memory notes.
-ORDER_ID_PATTERN = re.compile(r'\bBO[- ]?\d{6}\b', re.I)
+def orders_for_request(orders, action, now=None):
+    """The orders a signed-in customer's request without an order ID can mean, from their recent orders.
+
+    A status question means the orders still in progress, or the newest order when none is. A cancellation or a
+    delivery-detail change only matches orders whose status allows it; an address fix after dispatch counts, as
+    it becomes a courier request. A return ('return', which needs now) matches orders delivered within
+    RETURN_LOOKUP_WINDOW that aren't refunded. orders come from db.customer_orders (in-progress first, then newest
+    first)."""
+    action = action or 'status'
+    if action == 'return':
+        return [o for o in orders if o.get('status') == 'Delivered' and not o.get('refunded') and o.get('delivered_at')
+                and now - o['delivered_at'] <= RETURN_LOOKUP_WINDOW]
+    if action == 'cancel':
+        return [o for o in orders if cancellation_eligibility(o).status == 'eligible']
+    if action.startswith('modify_'):
+        change = action.removeprefix('modify_')
+        return [o for o in orders if modification_eligibility(o, change).status in ('eligible', 'escalate')]
+    in_progress = [o for o in orders if o.get('status') in OPEN_STATUSES and not o.get('refunded')]
+    return in_progress or orders[:1]
+
+
+# Order IDs as customers write them: BO-100004, bo 100004 or BO100004, also with a zero for the O (B0-100004) or a
+# dash other than the plain hyphen (from copy-paste or smart punctuation). Group 1 is the six digits. The router reads
+# order IDs with it, and it keeps order IDs out of memory notes and out of the text searched for a phone number or pin
+# code. PHONE_PATTERN also keeps phone numbers out of memory notes.
+ORDER_ID_PATTERN = re.compile(r'\bB[O0][\s\-\u2010-\u2015]?(\d{6})\b', re.I)
 PHONE_PATTERN = re.compile(r'(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)')
 _PINCODE = re.compile(r'(?<!\d)[1-9]\d{2}\s?\d{3}(?!\d)')
 

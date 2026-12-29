@@ -19,7 +19,7 @@ def test_turn_context_returns_the_memory_row_and_recent_history_in_order(db):
 
 
 def test_turn_context_for_an_empty_thread(db):
-    assert turn_context('nobody') == {'memory': None, 'history': [], 'unsummarised': 0}
+    assert turn_context('nobody') == {'memory': None, 'history': [], 'unsummarised': 0, 'owner': None}
 
 
 def _created(thread):

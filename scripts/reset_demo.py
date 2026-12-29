@@ -1,7 +1,8 @@
 """Reset the demo orders and approval requests in DATABASE_URL.
 
 DESTRUCTIVE: truncates orders, refund_requests and action_requests, then reseeds data/orders.json
-so delivery dates are relative to today again. Conversations, events and tickets are kept.
+so order, delivery and expected-delivery dates are relative to today again. Conversations, events,
+tickets and the demo customers (data/customers.json; missing ones are added) are kept.
 
     uv run python scripts/reset_demo.py --yes
 """
