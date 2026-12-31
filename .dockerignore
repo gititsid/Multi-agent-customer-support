@@ -1,0 +1,8 @@
+# Keep secrets, the local virtualenv and caches out of the build context.
+.env
+.venv
+.git
+**/__pycache__
+**/.DS_Store
+.pytest_cache
+.ruff_cache
