@@ -1,6 +1,9 @@
+import time
+
 import pytest
 
 from app.agents.nodes import knowledge
+from app.services import vectorstore
 from app.services.vectorstore import search_knowledge
 from tests.fakes import add_kb_chunk
 
@@ -56,3 +59,26 @@ def test_the_trace_lists_every_passage_and_which_ones_the_reply_cites(kb, monkey
     sources = out['answer'].split('\n\nSources:\n')[1]
     assert detail['cited'] == 3
     assert ['§' + p['section'] in sources for p in detail['passages']] == [True, True, True, False]
+
+
+def test_keep_warm_pings_until_stopped_and_outlives_a_failed_ping(monkeypatch, caplog):
+    pings = []
+
+    class Index:
+        def describe_index_stats(self):
+            pings.append(time.monotonic())
+            if len(pings) == 1:
+                raise ConnectionError('Pinecone unreachable')
+
+    monkeypatch.setattr(vectorstore, 'index', lambda: Index())
+    stop = vectorstore.keep_warm(interval=0.01)
+    deadline = time.monotonic() + 2
+    while len(pings) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    assert len(pings) >= 3  # the first ping is immediate, and the failure did not end the loop
+    assert 'Pinecone keep-warm request failed: ConnectionError: Pinecone unreachable' in caplog.text
+    time.sleep(0.05)  # lets a ping already under way finish
+    count = len(pings)
+    time.sleep(0.05)
+    assert len(pings) == count

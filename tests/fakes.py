@@ -59,11 +59,16 @@ def _matches(metadata, flt):
 
 
 class FakeIndex:
-    """Pinecone Index with upsert, query (with $eq filters), list(prefix) and delete."""
+    """Pinecone Index with upsert, query (with $eq filters), list(prefix), delete and describe_index_stats."""
 
     def __init__(self):
         self.namespaces = {}
         self.calls = []
+
+    def describe_index_stats(self, **kwargs):
+        # The app's keep-warm thread calls this; it touches no records, so it is not added to calls.
+        return SimpleNamespace(dimension=DIM, total_vector_count=sum(map(len, self.namespaces.values())),
+                               namespaces={ns: SimpleNamespace(vector_count=len(r)) for ns, r in self.namespaces.items()})
 
     def upsert(self, vectors, namespace=None, **kwargs):
         ns = self.namespaces.setdefault(namespace or '', {})

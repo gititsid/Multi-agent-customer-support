@@ -1,9 +1,16 @@
 """Pinecone index access and knowledge-base search. No offline fallback: a broken setup fails loudly."""
+import logging
+import threading
 import time
 from functools import lru_cache
 from app.config import settings
 from app.services import embeddings
 from app.services.embeddings import DIM
+
+# Pinecone closes a connection after 90 s without a request. A search after a longer pause then opens a new one,
+# a TCP and TLS handshake to the index's region that added 1.5-2 s to the search in local testing.
+# describe_index_stats uses no read units, and one a minute keeps the pooled connection open.
+KEEP_WARM_SECONDS = 60
 
 
 @lru_cache(maxsize=1)
@@ -33,6 +40,24 @@ def ensure_index():
 @lru_cache(maxsize=1)
 def index():
     return ensure_index()
+
+
+def _keep_warm(stop, interval):
+    while True:
+        try:
+            index().describe_index_stats()
+        except Exception as e:
+            logging.getLogger(__name__).warning('Pinecone keep-warm request failed: %s: %s',
+                                                type(e).__name__, str(e)[:200])
+        if stop.wait(interval):
+            return
+
+
+def keep_warm(interval=KEEP_WARM_SECONDS):
+    """Open the connection searches use now, then keep it open from a daemon thread. Set the returned event to stop."""
+    stop = threading.Event()
+    threading.Thread(target=_keep_warm, args=(stop, interval), name='pinecone-keep-warm', daemon=True).start()
+    return stop
 
 
 def search_knowledge(query, k=5):

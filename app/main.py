@@ -39,12 +39,13 @@ app.mount('/static', StaticFiles(directory=BASE/'static'), name='static')
 templates = Jinja2Templates(directory=BASE/'templates')
 workflow = None
 _checkpoint_pool = None
+_stop_keep_warm = None
 
 
 
 @app.on_event('startup')
 def startup():
-    global workflow, _checkpoint_pool
+    global workflow, _checkpoint_pool, _stop_keep_warm
     if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
     # Pay the ~2 s connection cost here, once, instead of on every request.
     open_pool()
@@ -60,12 +61,16 @@ def startup():
     # Fail startup loudly if Pinecone is unreachable or the index has the wrong dimension.
     # Documents are loaded separately: uv run python -m app.knowledge.ingest data/docs
     vectorstore.index()
+    # Keeps the search connection open between chats (see vectorstore.KEEP_WARM_SECONDS).
+    _stop_keep_warm = vectorstore.keep_warm()
 
 
 
 @app.on_event('shutdown')
 def shutdown():
-    global _checkpoint_pool
+    global _checkpoint_pool, _stop_keep_warm
+    if _stop_keep_warm is not None: _stop_keep_warm.set()
+    _stop_keep_warm = None
     if _checkpoint_pool is not None: _checkpoint_pool.close()
     _checkpoint_pool = None
     close_pool()
